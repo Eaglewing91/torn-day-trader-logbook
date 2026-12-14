@@ -769,9 +769,9 @@
     }
   `);
 
-  // Interface: a glass HUD after Darkfire's 39th Street Stock Fund site (bracketed
-  // panels, figure strip, glowing headings), in a dark red theme. No web fonts are
-  // loaded; Orbitron and Rajdhani are used when installed, system fonts otherwise.
+  // Interface: a glass HUD (bracketed panels, figure strip, glowing headings) in a
+  // dark red theme. No web fonts are loaded; Orbitron and Rajdhani are used when
+  // installed, system fonts otherwise.
   GM_addStyle(`
     #tsl-page{--bg:#060607;--surface:rgba(17,17,20,.8);--raised:rgba(26,26,30,.92);--line:rgba(255,255,255,.09);
       --line2:rgba(255,70,88,.5);--text:#f4f4f6;--muted:#9a9aa3;--red:#ff3b4e;--green:#2dffb0;--down:#ff4d4d;

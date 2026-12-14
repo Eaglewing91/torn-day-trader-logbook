@@ -14,7 +14,7 @@
 - **Read now** in Benefits takes a reading on request, and the section says when it was last read or why it has no data.
 
 ### Changed
-- **New interface:** bracketed glass panels, a figure strip and a dark red theme, after the style of Darkfire's 39th Street Stock Fund site (used with permission). No web fonts are loaded.
+- **New interface:** bracketed glass panels, a figure strip and a dark red theme. No web fonts are loaded.
 - **Capital is now Trading Fund:** what you paid for the holdings you have now, leaving out the ones marked as blocks. ROI is profit on that figure. Previously it was the most you had invested at once in the stocks traded in the selected range.
 - The Holdings tab's automatic Block tag is replaced by the Block checkbox.
 - Backup and Restore include tracking history. Clear Cache also clears it.
