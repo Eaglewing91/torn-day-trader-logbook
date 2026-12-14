@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.6.1 — 2026-12-14
+
+### New
+- **Themes:** choose the look in Settings. There are four: **Emerald Terminal** (black and mint, monospaced, the default), **Aurora Glass** (frosted cards over slow-moving violet and teal light), **Gold Ledger** (black and gold with serif figures) and **Arctic** (a light theme in pale blue-grey with a teal accent). The choice applies straight away and is remembered.
+- **Motion:** cards rise into place and the charts draw when you open a section, and tiles lift slightly on hover. Each theme adds one touch of its own: a blinking cursor, drifting light, a sheen on the profit strip or a soft glow. Motion plays when a section opens, not on the regular refreshes, and is skipped on devices set to reduce motion.
+
+### Changed
+- The interface from 1.6.0 is replaced by the themes above. The highlighted corners, scanline overlay and grid backdrop are gone.
+- Charts take their colours from the chosen theme, and their axis labels have more room.
+
+### Not changed
+- No change to the API calls, key access, tracking, the Ledger maths or saved data.
+
 ## 1.6.0 — 2026-12-14
 
 ### New
