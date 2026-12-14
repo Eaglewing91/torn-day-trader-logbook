@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.6.0 — 2026-12-14
+
+### New
+- **Overview section:** your stock value, 30-day stock profit and networth at a glance, with charts for live stock value, profit if sold now, networth and stock profit each month. Profit figures come from the trades already saved by the ledger, so they match the Ledger section.
+- **Current holdings:** one line per purchase, with its shares, buy price, current value and what you would make if you sold it now. **Total profit if sold now** adds these up after Torn's 0.10% sell fee.
+- **Benefits section:** every stock's benefit block, with what it pays, how many blocks you own (for example 2/10, or 1/1 for passive perks), progress toward the next payout, and a Ready marker when a payout can be collected. Each card shows the next block's price and what it would pay. Filters: All, Owned, Ready and Unowned.
+- **Unowned ranking:** blocks you do not hold are ranked by yearly return on the first block. Cash payouts use the fixed amount; item and points payouts use Torn's own market value. Perks, bars and random properties have no cash value and are listed unranked.
+- **Tracking:** while any Torn page is open, one tab reads your stock value, holdings and any new trades about once a minute (or every 2 or 5 minutes), and your networth, stock profit and item values once an hour. New trades appear in the Ledger without pressing Refresh. Tracking can be switched off in Settings.
+- **Sale alerts:** an optional notification each time a purchase's profit-if-sold passes the next step you choose (every +0.25%, +0.50%, +1%, +2% or +5%), measured against that purchase's own buy price after the sell fee. A step only repeats after a real dip.
+- **Block checkbox:** tick a holding to mark it as a benefit block. Blocks are left out of the Trading Fund, the sold-now figures and sale alerts. This replaces Exclude; existing exclusions carry over as ticks.
+- **Settings menu:** the API key, Test Key, ToS, tracking choices, Backup, Restore and the clear buttons now sit behind a Settings button. It opens by default when no key is saved.
+- **Read now** in Benefits takes a reading on request, and the section says when it was last read or why it has no data.
+
+### Changed
+- **New interface:** bracketed glass panels, a figure strip and a dark red theme, after the style of Darkfire's 39th Street Stock Fund site (used with permission). No web fonts are loaded.
+- **Capital is now Trading Fund:** what you paid for the holdings you have now, leaving out the ones marked as blocks. ROI is profit on that figure. Previously it was the most you had invested at once in the stocks traded in the selected range.
+- The Holdings tab's automatic Block tag is replaced by the Block checkbox.
+- Backup and Restore include tracking history. Clear Cache also clears it.
+- The script now runs on every Torn page so tracking can continue. Outside the Stocks page it only runs the read timer and changes nothing on screen.
+
+### Key access
+- A Custom key now needs **user → networth, personalstats** and **torn → items, pawnshop** in addition to **user → log, profile, stocks** and **torn → stocks**. A Full Access key works as before.
+- Without the extra selections the Ledger still works; the affected figures stay blank and the page says what to add.
+
+### API use
+- About 3 calls a minute while a Torn page is open (stock prices, your holdings, new trades), plus 4 an hour. Every request goes to api.torn.com. Nothing is requested from Torn's game pages.
+- The first networth history load makes up to 15 extra calls per read for a few reads, once.
+- Sale alerts use Tampermonkey's notifications, so it asks for that permission on update. Alerts only fire while a Torn page is open.
+- The ToS panel and the Terms of Service table at the top of the script are updated to match.
+
+### Not changed
+- The trade import, average-cost maths, filters, CSV export and manual buy prices work as before.
+- The website version in `docs/` has not been rebuilt for this release.
+
 ## 1.5.1 — 2026-11-25
 
 ### Changed

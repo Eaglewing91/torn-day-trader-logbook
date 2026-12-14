@@ -1,19 +1,20 @@
 // ==UserScript==
 // @name         Torn Stock Ledger
 // @namespace    https://github.com/Eaglewing91
-// @version      1.5.1
+// @version      1.6.0
 // @author       Eaglewing [571041]
 // @homepageURL  https://github.com/Eaglewing91/torn-day-trader-logbook
 // @updateURL    https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js
 // @downloadURL  https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js
 // @description  View your Torn stock trades, costs, fees and profit for 7/14/30 days, custom dates or your full account history. Uses only your own API data; your key and trades are stored locally and never shared. Requires a Custom key (user log, profile, stocks; torn stocks) or a Full Access key.
-// @match        https://www.torn.com/page.php?sid=stocks*
+// @match        https://www.torn.com/*
 // @run-at       document-idle
 // @noframes
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
+// @grant        GM_notification
 // @connect      api.torn.com
 // @license      MIT
 // ==/UserScript==
@@ -21,11 +22,13 @@
 // Terms of Service (also shown in-page via the ToS button next to the key box)
 // | Data Storage            | Data Sharing | Purpose of Use                                   | Key Storage & Sharing                        | Key Access Level                                       |
 // |-------------------------|--------------|--------------------------------------------------|----------------------------------------------|--------------------------------------------------------|
-// | Only locally            | Nobody       | Non malicious statistical analysis (own stock    | Stored locally (Tampermonkey) / Not shared;  | Custom - user: log, profile, stocks; torn: stocks      |
-// | (Tampermonkey storage)  |              | trade costs, fees and profit)                    | used only for api.torn.com calls             | (or Full Access)                                       |
+// | Only locally            | Nobody       | Non malicious statistical analysis (own stock    | Stored locally (Tampermonkey) / Not shared;  | Custom - user: log, profile, stocks, networth,         |
+// | (Tampermonkey storage)  |              | trades, stock value, stock profit and networth)  | used only for api.torn.com calls             | personalstats; torn: stocks, items, pawnshop (or Full)  |
 //
 // On the Stocks page a "Torn Stock Ledger" link is added to the header. On the
 // ledger URL the stock application is replaced with the ledger page.
+// Tracking: while any Torn page is open, one tab reads your stock value from the
+// API about once a minute, along with any new trades, and your networth and stock profit once an hour.
 // Network use: only calls to api.torn.com, with the key sent in the
 // Authorization header. If Torn's older v1 stock-names call rejects the header,
 // that one call sends the key in the address instead (still only to api.torn.com). Nothing is requested from torn.com pages and no data
@@ -66,7 +69,18 @@
     pause: 'torn_stock_ledger_api_pause_v1',
     v1Query: 'torn_stock_ledger_v1_query_key_v1',
     holdings: 'torn_stock_ledger_holdings_v1',
-    excluded: 'torn_stock_ledger_excluded_v1'
+    excluded: 'torn_stock_ledger_excluded_v1',
+    live: 'torn_stock_ledger_live_v1',
+    liveHold: 'torn_stock_ledger_live_holdings_v1',
+    blocks: 'torn_stock_ledger_benefit_blocks_v1',
+    trackState: 'torn_stock_ledger_track_state_v1',
+    payoutValues: 'torn_stock_ledger_payout_values_v1',
+    sold: 'torn_stock_ledger_sold_now_v1',
+    marks: 'torn_stock_ledger_sale_marks_v1',
+    settings: 'torn_stock_ledger_settings_v1',
+    track: 'torn_stock_ledger_track_v1',
+    pollLock: 'torn_stock_ledger_track_lock_v1',
+    section: 'torn_stock_ledger_section_v1'
   });
   const API_COMMENT = 'StockLedger';
   // TornPDA swaps this placeholder for the user's key. It is split so PDA's
@@ -195,7 +209,7 @@
   }
 
   // ---------- API ----------
-  const KEY_HELP = 'Use a Custom key with user → log, profile and stocks and torn → stocks, or a Full Access key.';
+  const KEY_HELP = 'Use a Custom key with user → log, profile, stocks, networth and personalstats and torn → stocks, or a Full Access key.';
   const API_ERRORS = {
     1: 'No API key reached Torn. Enter your key and try again.',
     2: 'Incorrect API key. Check the key and try again.',
@@ -755,16 +769,177 @@
     }
   `);
 
+  // Interface: a glass HUD after Darkfire's 39th Street Stock Fund site (bracketed
+  // panels, figure strip, glowing headings), in a dark red theme. No web fonts are
+  // loaded; Orbitron and Rajdhani are used when installed, system fonts otherwise.
+  GM_addStyle(`
+    #tsl-page{--bg:#060607;--surface:rgba(17,17,20,.8);--raised:rgba(26,26,30,.92);--line:rgba(255,255,255,.09);
+      --line2:rgba(255,70,88,.5);--text:#f4f4f6;--muted:#9a9aa3;--red:#ff3b4e;--green:#2dffb0;--down:#ff4d4d;
+      --glow:0 0 18px rgba(255,59,78,.38);
+      --mark:Orbitron,Eurostile,"Bank Gothic",Rajdhani,"Segoe UI",system-ui,sans-serif;
+      --fig:Rajdhani,"Exo 2","Segoe UI",Roboto,system-ui,sans-serif;
+      position:relative;border:1px solid var(--line2);border-radius:4px;color:var(--text);
+      font:14px/1.5 "Exo 2","Segoe UI",Roboto,system-ui,sans-serif;font-variant-numeric:tabular-nums;
+      background:radial-gradient(1000px 420px at 10% -10%,rgba(255,59,78,.06),transparent 60%),
+        linear-gradient(rgba(255,255,255,.025) 1px,transparent 1px) 0 0/100% 34px,
+        linear-gradient(90deg,rgba(255,255,255,.025) 1px,transparent 1px) 0 0/34px 100%,var(--bg);
+      box-shadow:0 0 0 1px rgba(255,59,78,.08),0 0 34px rgba(255,59,78,.14),0 14px 36px #0008}
+    #tsl-page::after{content:"";position:absolute;inset:0;z-index:3;pointer-events:none;
+      background:repeating-linear-gradient(0deg,rgba(255,255,255,.016) 0 1px,transparent 1px 3px)}
+
+    #tsl-page .header{padding:14px 20px;background:rgba(10,10,12,.85);border-bottom:1px solid var(--line);box-shadow:none}
+    #tsl-page .mark{display:none}
+    #tsl-page h2{font:800 20px/1 var(--mark);letter-spacing:.07em;color:var(--text)}
+    #tsl-page h2 b{color:var(--red);text-shadow:var(--glow)}
+    #tsl-page .subtitle{margin-top:6px;color:var(--muted)!important;font:600 12px var(--fig);letter-spacing:.14em}
+    #tsl-page h3{margin:0 0 10px;font:700 20px var(--fig);letter-spacing:.08em;color:var(--text)}
+    #tsl-page label{font:600 12px var(--fig);letter-spacing:.08em;color:var(--muted)}
+
+    #tsl-page .button,#tsl-page .tab,#tsl-page .sec,#tsl-page .gear,#tsl-page .exclude-toggle,#tsl-page .edit,#tsl-page .back{
+      border:1px solid var(--line2)!important;border-radius:0!important;background:rgba(255,255,255,.03)!important;
+      color:var(--text)!important;font:600 14px var(--fig)!important;letter-spacing:.05em;text-decoration:none;box-shadow:none}
+    #tsl-page .button:hover,#tsl-page .tab:hover,#tsl-page .sec:hover,#tsl-page .gear:hover,#tsl-page .back:hover,
+    #tsl-page .exclude-toggle:hover{background:rgba(255,255,255,.08)!important;box-shadow:var(--glow);text-decoration:none}
+    #tsl-page .button.active,#tsl-page .button.primary,#tsl-page .tab.active,#tsl-page .sec.active,#tsl-page .gear.active,
+    #tsl-page .exclude-toggle.on{background:#b3202f!important;
+      border-color:var(--red)!important;color:#fff!important;box-shadow:var(--glow)}
+    #tsl-page .button.armed{background:#d32b3b!important}
+    #tsl-page .button{min-height:36px;padding:0 13px}
+    #tsl-page .back{padding:8px 13px}
+    #tsl-page input,#tsl-page select{height:36px;border:1px solid var(--line2)!important;border-radius:0;
+      background:rgba(6,6,7,.85)!important;font:500 14px var(--fig)}
+    #tsl-page input:focus-visible,#tsl-page select:focus-visible,#tsl-page button:focus-visible{outline:2px solid var(--red);outline-offset:1px}
+
+    #tsl-page .sections{display:flex;gap:8px;padding:10px 20px;background:rgba(10,10,12,.6);border-bottom:1px solid var(--line)}
+    #tsl-page .sec{flex:1;min-height:40px;padding:0 10px}
+    #tsl-page .gear{flex:0 0 auto;min-height:40px;padding:0 14px;color:var(--muted)!important}
+    #tsl-page .toolbar,#tsl-page .toolbar.dates,#tsl-page .toolbar.secondary,#tsl-page .filterbar,#tsl-page .tos{
+      background:rgba(10,10,12,.5);border-bottom:1px solid var(--line)}
+    #tsl-page #tsl-settings .spacer{display:none}
+    #tsl-page .progress{height:2px;background:var(--line)}
+    #tsl-page .progress>span{box-shadow:var(--glow)}
+
+    #tsl-page .card,#tsl-page .panel,#tsl-page #tsl-results{position:relative;border:1px solid var(--line);border-radius:4px;
+      background:var(--surface);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:none}
+    #tsl-page .card::before,#tsl-page .card::after,#tsl-page .panel::before,#tsl-page .panel::after,
+    #tsl-page #tsl-results::before,#tsl-page #tsl-results::after{content:"";position:absolute;width:12px;height:12px;
+      border:2px solid var(--red);opacity:.75;pointer-events:none}
+    #tsl-page .card::before,#tsl-page .panel::before,#tsl-page #tsl-results::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+    #tsl-page .card::after,#tsl-page .panel::after,#tsl-page #tsl-results::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+    #tsl-page .card{padding:12px 14px}
+    #tsl-page .card.profit{border-color:var(--line2)}
+    #tsl-page .card small{font:600 13px var(--fig);letter-spacing:.08em;color:var(--muted);text-transform:none}
+    #tsl-page .card strong{margin-top:2px;font:700 clamp(22px,2.9vw,34px)/1.1 var(--fig);text-shadow:0 0 22px currentColor}
+    #tsl-page .card strong.positive,#tsl-page .positive,#tsl-page .buy,#tsl-page .card .roi.positive{color:var(--green)}
+    #tsl-page .card strong.negative,#tsl-page .negative,#tsl-page .sell,#tsl-page .card .roi.negative{color:var(--down)}
+    #tsl-page .card .roi{font:600 13px var(--fig);letter-spacing:.03em}
+    #tsl-page .panel{min-width:0;margin-bottom:12px;padding:16px}
+
+    #tsl-page .tabs{padding:14px 20px 4px}
+    #tsl-page .tab{min-height:34px;padding:0 11px}
+    #tsl-page #tsl-results{gap:0;width:auto;margin:0 20px 20px;padding:0}
+    #tsl-page .trade-card{border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent}
+    #tsl-page .trade-card:last-of-type{border-bottom:0}
+    #tsl-page .trade-card:nth-child(2n){background:rgba(255,255,255,.015)}
+    #tsl-page .trade-card:hover,#tsl-page .trade-card.selected{background:rgba(255,255,255,.05);box-shadow:inset 2px 0 0 var(--red)}
+    #tsl-page .trade-main{font-family:var(--fig)!important;font-size:14px!important}
+    #tsl-page .trade-cell small,#tsl-page .trade-field small{font:600 11px var(--fig)!important;letter-spacing:.07em;color:var(--muted)}
+    #tsl-page .trade-details{background:rgba(6,6,7,.6);border-top:1px solid var(--line)}
+    #tsl-page .position{border:1px solid var(--line);border-radius:0;background:rgba(255,255,255,.02)}
+    #tsl-page .missing{border-radius:0}
+    #tsl-page .tos-table{border-color:var(--line);border-radius:0;background:var(--line)}
+    #tsl-page .tos-table>div{background:#0c0c0e}
+    #tsl-page .tos-table b{background:rgba(255,255,255,.04)}
+    #tsl-page .footer{background:rgba(10,10,12,.75);border-top:1px solid var(--line);font:500 13px var(--fig);letter-spacing:.03em}
+    #tsl-page .tip{border:1px solid var(--line2);border-radius:0;background:#0c0c0e}
+    #tsl-page .note{color:var(--muted)}
+    #tsl-page .tos-note a{color:var(--text)!important}
+
+    #tsl-page .tracking{padding:14px 20px 18px}
+    #tsl-page .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));gap:12px;margin-bottom:12px}
+    /* Tile figures stay on one line and scale with the tile's own width. */
+    #tsl-page .tiles .card{container-type:inline-size}
+    #tsl-page .tiles .card strong{white-space:nowrap;overflow-wrap:normal;font-size:24px;font-size:clamp(17px,15cqi,32px)}
+    #tsl-page .pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:12px}
+    #tsl-page .chart{display:block;width:100%;height:auto}
+    #tsl-page .chart text{font-family:var(--fig)}
+    #tsl-page .chart-tip{min-height:18px;margin-top:4px;color:var(--muted);font:500 13px var(--fig)}
+    #tsl-page .ben-filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px}
+    #tsl-page .read-at{margin-left:auto;color:var(--muted);font:500 13px var(--fig)}
+    #tsl-page .tab:disabled{opacity:.55;cursor:default}
+    #tsl-page .ben-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:12px}
+    #tsl-page .ben{opacity:.62}
+    #tsl-page .ben.owned{opacity:1}
+    #tsl-page .ben.ready{border-color:var(--green)}
+    #tsl-page .ben::before,#tsl-page .ben::after{display:none}
+    #tsl-page .ben.owned::before,#tsl-page .ben.owned::after{display:block}
+    #tsl-page .ben-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    #tsl-page .ben-top b{font:700 20px var(--fig);letter-spacing:.06em}
+    #tsl-page .badge{padding:1px 8px;border:1px solid var(--line2);font:600 12px var(--fig);letter-spacing:.06em;white-space:nowrap}
+    #tsl-page .badge.go{border-color:var(--green);color:var(--green)}
+    #tsl-page .badge.off{border-color:var(--line);color:var(--muted)}
+    #tsl-page .badge.rank{border-color:var(--red);color:#fff;background:#b3202f}
+    #tsl-page .ben.unowned-view{opacity:1}
+    #tsl-page .ben-pay{margin:6px 0 4px;font:700 18px/1.2 var(--fig);overflow-wrap:anywhere}
+    #tsl-page .ben small{margin-top:2px;font:500 13px var(--fig);letter-spacing:.02em;text-transform:none}
+    #tsl-page .ben-next{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+    #tsl-page .ben-next small{margin:0}
+    #tsl-page .ben-next b{display:block;font:700 17px/1.2 var(--fig);overflow-wrap:anywhere}
+    #tsl-page .track-note{margin-bottom:12px;color:#ffc94d;font:600 14px var(--fig);letter-spacing:.04em}
+    #tsl-page .track-settings{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px}
+    #tsl-page .track-settings label{display:flex;align-items:center;gap:6px}
+    #tsl-page .hold-row{display:grid;grid-template-columns:.9fr 1.2fr 1fr 1.1fr 1.1fr 52px;align-items:center;gap:8px;padding:9px 2px;
+      border-bottom:1px solid var(--line);text-align:right;white-space:nowrap;font:500 16px var(--fig)}
+    #tsl-page .hold-row>:first-child{text-align:left;font-weight:700}
+    #tsl-page .hold-row.head{color:var(--muted);font:600 13px var(--fig);letter-spacing:.07em;border-bottom-color:rgba(255,255,255,.2)}
+    #tsl-page .hold-row.total{border-bottom:0;font-weight:700}
+    #tsl-page .hold-row.ignored>span{opacity:.38}
+    #tsl-page .hold-row>span{min-width:0}
+    #tsl-page .hold-row .compact{display:none}
+    #tsl-page .hold-row>span small{display:block;color:var(--muted);font:500 12px var(--fig)}
+    #tsl-page input[type=checkbox]{width:18px;height:18px;padding:0;margin:0;accent-color:var(--red);cursor:pointer}
+    #tsl-page .hold-row input[type=checkbox]{justify-self:end}
+    #tsl-page .block-check{display:inline-flex;align-items:center;gap:6px;cursor:pointer}
+    #tsl-page .sold-now{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:12px;padding:12px 14px;
+      border:1px solid var(--line2);background:rgba(255,255,255,.03)}
+    #tsl-page .sold-now b{display:block;font:700 15px var(--fig);letter-spacing:.08em}
+    #tsl-page .sold-now small{display:block;margin-top:2px;color:var(--muted);font-size:12px}
+    #tsl-page .sold-now strong{font:700 clamp(20px,2.6vw,30px)/1.1 var(--fig);white-space:nowrap;text-shadow:0 0 22px currentColor}
+    #tsl-page .nw-row{display:flex;justify-content:space-between;gap:12px;padding:9px 2px;border-bottom:1px solid var(--line);font:500 16px var(--fig)}
+    #tsl-page .nw-row:last-child{border-bottom:0}
+    #tsl-page .nw-row.total{font-weight:700;font-size:18px;border-bottom-color:rgba(255,255,255,.2)}
+    #tsl-page .nw-row span{color:var(--muted)}
+    @media(max-width:850px){
+      #tsl-page .sections,#tsl-page .tracking,#tsl-page .header{padding-left:12px;padding-right:12px}
+      #tsl-page #tsl-results{margin:0 12px 16px;padding:0}
+    }
+    @media(max-width:520px){
+      #tsl-page .hold-row{grid-template-columns:.7fr 1.2fr 1.1fr .9fr 1.1fr 44px;gap:4px;font-size:12px}
+      #tsl-page .hold-row.head{font-size:11px}
+      #tsl-page .hold-row .full{display:none}
+      #tsl-page .hold-row .compact{display:inline}
+      #tsl-page .sec,#tsl-page .gear{padding:0 3px;font-size:12px!important;letter-spacing:0}
+      #tsl-page h2{font-size:17px}
+    }
+  `);
+
   function makePage() {
     const page = document.createElement('section');
     page.id = 'tsl-page';
     page.innerHTML = `
       <div class="header">
         <div class="heading"><span class="mark">S</span>
-          <div><h2>Torn Stock Ledger</h2><div class="subtitle">Trades · Costs · Profit</div></div>
+          <div><h2>Torn <b>Stock Ledger</b></h2><div class="subtitle">Trades · Profit · Benefits</div></div>
         </div>
         <a class="back" href="/page.php?sid=stocks">Back to Stocks</a>
       </div>
+      <div class="sections">
+        <button class="sec" type="button" data-section="overview">Overview</button>
+        <button class="sec" type="button" data-section="ledger">Ledger</button>
+        <button class="sec" type="button" data-section="benefits">Benefits</button>
+        <button id="tsl-settings-toggle" class="gear" type="button" aria-expanded="false" aria-controls="tsl-settings">Settings</button>
+      </div>
+      <div class="ledger-part">
       <div class="toolbar">
         <div class="toolbar-group">
           <label>View</label>
@@ -786,6 +961,8 @@
           <button id="tsl-clear-dates" class="button" type="button">Clear Dates</button>
         </div>
       </div>
+      </div>
+      <div id="tsl-settings" hidden>
       <div class="toolbar secondary">
         <span class="spacer"></span>
         <div class="toolbar-group">
@@ -811,15 +988,18 @@
         <div class="tos-table" role="table" aria-label="Torn Stock Ledger Terms of Service">
           <div role="row"><b role="rowheader">Data Storage</b><span role="cell">Only locally (Tampermonkey / TornPDA storage on your device)</span></div>
           <div role="row"><b role="rowheader">Data Sharing</b><span role="cell">Nobody</span></div>
-          <div role="row"><b role="rowheader">Purpose of Use</b><span role="cell">Non malicious statistical analysis of your own stock trades (costs, fees and profit)</span></div>
+          <div role="row"><b role="rowheader">Purpose of Use</b><span role="cell">Non malicious statistical analysis of your own stock trades, stock value, stock profit and networth</span></div>
           <div role="row"><b role="rowheader">Key Storage &amp; Sharing</b><span role="cell">Stored locally / Not shared. Used only for calls to api.torn.com, sent in the Authorization header (if Torn's older stock-names call rejects the header, that one call sends it in the address instead)</span></div>
-          <div role="row"><b role="rowheader">Key Access Level</b><span role="cell">Custom: user → log, profile, stocks; torn → stocks. A Full Access key also works</span></div>
+          <div role="row"><b role="rowheader">Key Access Level</b><span role="cell">Custom: user → log, profile, stocks, networth, personalstats; torn → stocks, items, pawnshop. A Full Access key also works</span></div>
         </div>
         <p class="tos-note">The key and your trade cache never leave your device except in requests to Torn's own API.
-          Calls are labelled "StockLedger" in your Torn API access log. Clear the key field to delete the stored key.
+          Calls are labelled "StockLedger" in your Torn API access log.
+          While a Torn page is open, your stock value and any new trades are read about once a minute, and your networth and stock profit once an hour. Clear the key field to delete the stored key.
           Backup saves a file to your device only, and never includes your key.
           <a href="https://www.torn.com/api.html" target="_blank" rel="noopener">Torn API</a></p>
       </div>
+      </div>
+      <div class="ledger-part">
       <div class="progress" id="tsl-progress" role="progressbar"
         aria-label="History dates checked" aria-valuemin="0" aria-valuemax="100"><span></span></div>
       <div class="filterbar">
@@ -838,6 +1018,9 @@
       <div id="tsl-results" class="trades">
         <div class="note">Select a date range or choose Full History.</div>
       </div>
+      </div>
+      <div id="tsl-overview" class="tracking" hidden></div>
+      <div id="tsl-benefits" class="tracking" hidden></div>
       <div class="footer"><span id="tsl-status">Ready</span>
         <span>Made by Eaglewing [571041]</span></div>`;
 
@@ -1150,25 +1333,19 @@
         card.className = 'position holding' + (off ? ' excluded' : '');
         const name = document.createElement('b');
         name.textContent = tickerOf(item.stock);
-        const block = Number(state.stockMap?.[item.stock]?.block);
-        if (block > 0 && item.shares === block) {
-          const tag = document.createElement('i');
-          tag.textContent = 'Block';
-          name.appendChild(tag);
-        }
-        const toggle = document.createElement('button');
-        toggle.type = 'button';
-        toggle.className = 'exclude-toggle' + (off ? ' on' : '');
-        toggle.textContent = off ? 'Excluded' : 'Exclude';
-        toggle.setAttribute('aria-pressed', String(off));
-        toggle.dataset.tip = off ? 'Count this holding in capital again' : 'Leave this holding out of capital';
-        toggle.addEventListener('click', () => {
+        const toggle = document.createElement('label');
+        toggle.className = 'block-check';
+        toggle.dataset.tip = 'Tick if this holding is a benefit block, not trading money';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = off;
+        box.addEventListener('change', () => {
           const current = readObject(KEY.excluded);
-          if (current[item.id]) delete current[item.id];
-          else current[item.id] = true;
+          if (box.checked) current[item.id] = true; else delete current[item.id];
           GM_setValue(KEY.excluded, current);
           render();
         });
+        toggle.append(box, 'Block');
         name.appendChild(toggle);
         const shares = document.createElement('span');
         shares.textContent = quantity(item.shares) + ' shares';
@@ -1186,6 +1363,28 @@
     // each second with trades. Selling and rebuying the same money therefore
     // counts once, unlike Buy Cost, which adds up every trade. Holdings you
     // exclude (Holdings tab) are left out from the time they were bought.
+    // Capital: what you paid for the purchases you hold now, leaving out the ones
+    // you exclude. Uses the newest holdings on record (the minute reads or the
+    // Holdings tab). Returns null when no holdings have been read yet.
+    function currentCapital(ticker) {
+      const excluded = readObject(KEY.excluded);
+      const live = readObject(KEY.liveHold), saved = readObject(KEY.holdings);
+      const liveAt = Array.isArray(live.list) ? Number(live.at) || 0 : 0;
+      const savedAt = Array.isArray(saved.list) && !saved.error ? Number(saved.at) || 0 : 0;
+      if (!liveAt && !savedAt) return null;
+      const items = liveAt >= savedAt ?
+        live.list.map(h => ({ id: String(h?.id || ''), ticker: String(h?.a || ''), cost: h?.c })) :
+        saved.list.map(item => ({ id: item.id, ticker: tickerOf(item.stock),
+          cost: item.price != null ? item.shares * item.price : null }));
+      let total = 0;
+      for (const item of items) {
+        if (excluded[item.id] || !Number.isFinite(item.cost)) continue;
+        if (ticker !== 'ALL' && item.ticker !== ticker) continue;
+        total += item.cost;
+      }
+      return total;
+    }
+
     function peakCapital(rows, from, exclusions = {}) {
       const ordered = [...rows].sort((a, b) => a.ts - b.ts);
       const trading = (ticker, cost, shares, ts) => {
@@ -1260,15 +1459,15 @@
         profit: complete.reduce((sum, row) => sum + row.profit, 0),
         fee: sells.reduce((sum, row) => sum + row.fee, 0),
         bought: stockRows.filter(row => row.action === 'BUY').reduce((sum, row) => sum + row.spent, 0),
-        capital: peakCapital(stockRows, view.from, exclusionsByTicker())
+        capital: currentCapital(activeTicker) ?? peakCapital(stockRows, view.from, exclusionsByTicker())
       };
       const percent = (value) => value == null ? '—' : (value > 0 ? '+' : '') +
         value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%';
       const summary = find('#tsl-summary');
       summary.replaceChildren();
       for (const [label, value, title, special] of [
-        ['Capital', totals.capital, 'The most money you had invested at once in the stocks traded in this range (at cost), not counting holdings you exclude'],
-        ['Profit', totals.profit, 'Sell proceeds after fees minus buy cost. ROI is profit on capital; per trade is profit on buy cost', true],
+        ['Trading Fund', totals.capital, 'What you paid for the holdings you have now, not counting the ones you exclude'],
+        ['Profit', totals.profit, 'Sell proceeds after fees minus buy cost. ROI is profit on your trading fund; per trade is profit on buy cost', true],
         ['Fees Paid', totals.fee, 'Sale fees on every sell in this range']
       ]) {
         const card = document.createElement('div');
@@ -1577,10 +1776,13 @@
     confirmClick(find('#tsl-clear-cache'), 'Click again to clear', () => {
       GM_setValue(KEY.logs, {});
       GM_setValue(KEY.coverage, []);
+      for (const name of [KEY.live, KEY.sold]) GM_setValue(name, []);
+      for (const name of [KEY.track, KEY.liveHold, KEY.marks, KEY.blocks, KEY.payoutValues]) GM_setValue(name, {});
       render();
-      setStatus('Cached trade history cleared. Refresh to import it again.');
+      drawTracking();
+      setStatus('Cached trades and tracking history cleared. Refresh to import trades again.');
     });
-    find('#tsl-clear-cache').dataset.tip = 'Delete all cached trades; you will need to import them again';
+    find('#tsl-clear-cache').dataset.tip = 'Delete all cached trades and tracking history; trades will need importing again';
 
     // ---------- Backup / restore ----------
     // Moves imported history between the userscript and the website (or another
@@ -1603,7 +1805,9 @@
 
     function backup() {
       const logs = Object.values(readObject(KEY.logs));
-      if (!logs.length) {
+      const tracked = trackData();
+      const tracking = { live: liveData(), sold: soldData(), N: tracked.N, p: tracked.p, nw: tracked.nw };
+      if (!logs.length && !tracking.live.length && !tracking.N.length) {
         setStatus('Nothing to back up yet. Import some trades first.');
         return;
       }
@@ -1611,11 +1815,12 @@
         app: BACKUP_APP, format: 1, exported: now(),
         signup: Number(GM_getValue(KEY.signup, 0)) || null,
         coverage: coverage(), logs,
-        manual: readObject(KEY.manual), stockMap: readObject(KEY.stockMap), excluded: readObject(KEY.excluded)
+        manual: readObject(KEY.manual), stockMap: readObject(KEY.stockMap), excluded: readObject(KEY.excluded),
+        tracking
       };
       downloadFile('torn-stock-ledger-backup-' + stamp(now()).slice(0, 10) + '.json',
         JSON.stringify(data), 'application/json');
-      setStatus('Backed up ' + quantity(logs.length) + ' trades. The file does not include your API key.');
+      setStatus('Backed up ' + quantity(logs.length) + ' trades and your tracking history. The file does not include your API key.');
     }
 
     async function restore(file) {
@@ -1698,7 +1903,23 @@
           state.view = selectedRange(fromInput.value && toInput.value ? 'dates' : 'days');
           updateRangeButtons();
         }
+        // Tracking history is merged by time; readings already here are kept.
+        if (data.tracking && typeof data.tracking === 'object') {
+          const merge = (mine, theirs) => {
+            const have = new Set(mine.map(p => p[0]));
+            for (const p of pairs(theirs)) if (p[0] > 0 && p[0] <= now() && !have.has(p[0])) mine.push([p[0], p[1]]);
+            return mine.sort((a, b) => a[0] - b[0]);
+          };
+          GM_setValue(KEY.live, merge(liveData(), data.tracking.live));
+          GM_setValue(KEY.sold, merge(soldData(), data.tracking.sold));
+          const track = trackData();
+          merge(track.N, data.tracking.N);
+          merge(track.p, data.tracking.p);
+          GM_setValue(KEY.track, track);
+
+        }
         render();
+        drawTracking();
         setStatus('Restored ' + quantity(added) + ' new trades' +
           (manualAdded ? ' and ' + quantity(manualAdded) + ' manual buy prices' : '') +
           (skipped ? ' (' + quantity(skipped) + ' unreadable entries skipped)' : '') +
@@ -1755,8 +1976,723 @@
     if (!GM_getValue(KEY.api, '') && keyInput.value) {
       setStatus('Your TornPDA API key was filled in. Open ToS to see how it is used, then choose a range.');
     }
+    // ---------- Overview and Networth (drawn from saved data; makes no requests) ----------
+    const SVG = 'http://www.w3.org/2000/svg';
+    const short = (v) => {
+      if (v == null || !Number.isFinite(v)) return '—';
+      const a = Math.abs(v), sign = v < 0 ? '-' : '';
+      if (a >= 9.995e11) return sign + '$' + (a / 1e12).toFixed(2) + 't';
+      if (a >= 9.995e8) return sign + '$' + (a / 1e9).toFixed(2) + 'b';
+      if (a >= 9.995e5) return sign + '$' + (a / 1e6).toFixed(1) + 'm';
+      return sign + '$' + Math.round(a).toLocaleString();
+    };
+    const plus = (v) => (v > 0 ? '+' : '') + short(v);
+    const tone = (v) => v > 0 ? 'positive' : v < 0 ? 'negative' : '';
+    const dayText = (ts) => new Date(ts * 1000).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: '2-digit', timeZone: 'UTC' });
+    const timeText = (ts) => new Date(ts * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC' });
+    const valueAt = (list, ts) => { let found = null; for (const p of list) { if (p[0] <= ts) found = p[1]; else break; } return found; };
+    const svgNode = (tag, attrs, text) => {
+      const node = document.createElementNS(SVG, tag);
+      for (const [name, value] of Object.entries(attrs)) node.setAttribute(name, value);
+      if (text != null) node.textContent = text;
+      return node;
+    };
+    const make = (tag, className, text) => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text != null) node.textContent = text;
+      return node;
+    };
+    function tile(label, value, sub, valueClass = '', subClass = '') {
+      const card = make('div', 'card');
+      card.append(make('small', '', label), make('strong', valueClass, value));
+      if (sub) card.append(make('span', 'roi ' + (subClass || 'muted'), sub));
+      return card;
+    }
+    function panel(title) {
+      const box = make('div', 'panel');
+      box.append(make('h3', '', title));
+      return box;
+    }
+    function emptyChart(svg, width, height) {
+      svg.append(svgNode('text', { x: width / 2, y: height / 2, fill: '#9a9aa3', 'text-anchor': 'middle', 'font-size': 24 }, 'Collecting data'));
+    }
+    function lineChart(box, points, colour, label, height) {
+      const W = 1000, H = height, L = 100, R = 12, T = 14, B = 34;
+      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img' });
+      const tipLine = make('div', 'chart-tip');
+      box.append(svg, tipLine);
+      if (points.length < 2) return emptyChart(svg, W, H);
+      const x0 = points[0][0], x1 = points[points.length - 1][0];
+      let lo = Infinity, hi = -Infinity;
+      for (const p of points) { lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+      if (hi === lo) { hi += 1; lo -= 1; }
+      const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+      const X = (t) => L + (t - x0) / ((x1 - x0) || 1) * (W - L - R);
+      const Y = (v) => T + (hi - v) / (hi - lo) * (H - T - B);
+      for (const f of [0, 0.5, 1]) {
+        const v = lo + (hi - lo) * f, y = Y(v);
+        svg.append(svgNode('line', { x1: L, x2: W - R, y1: y, y2: y, stroke: 'rgba(255,255,255,.09)' }),
+          svgNode('text', { x: L - 8, y: y + 7, fill: '#9a9aa3', 'text-anchor': 'end', 'font-size': 22 }, short(v)));
+      }
+      let d = '';
+      points.forEach((p, i) => { d += (i ? 'L' : 'M') + X(p[0]).toFixed(1) + ' ' + Y(p[1]).toFixed(1); });
+      svg.append(svgNode('path', { d: d + 'L' + X(x1) + ' ' + (H - B) + 'L' + X(x0) + ' ' + (H - B) + 'Z', fill: colour, opacity: 0.13 }),
+        svgNode('path', { d, fill: 'none', stroke: colour, 'stroke-width': 2.5 }),
+        svgNode('text', { x: L, y: H - 6, fill: '#9a9aa3', 'font-size': 22 }, label(x0)),
+        svgNode('text', { x: W - R, y: H - 6, fill: '#9a9aa3', 'text-anchor': 'end', 'font-size': 22 }, label(x1)));
+      const dot = svgNode('circle', { r: 6, fill: colour, cx: -20, cy: -20 });
+      svg.append(dot);
+      const move = (event) => {
+        const rect = svg.getBoundingClientRect();
+        const clientX = event.touches ? event.touches[0].clientX : event.clientX;
+        const t = x0 + ((clientX - rect.left) / rect.width * W - L) / (W - L - R) * (x1 - x0);
+        let best = points[0];
+        for (const p of points) if (Math.abs(p[0] - t) < Math.abs(best[0] - t)) best = p;
+        dot.setAttribute('cx', X(best[0])); dot.setAttribute('cy', Y(best[1]));
+        tipLine.textContent = label(best[0]) + '   ' + short(best[1]);
+      };
+      svg.addEventListener('mousemove', move);
+      svg.addEventListener('touchstart', move, { passive: true });
+      svg.addEventListener('touchmove', move, { passive: true });
+    }
+    function barChart(box, rows, height, hint = '') {
+      const W = 1000, H = height, L = 100, R = 12, T = 18, B = 34;
+      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img' });
+      const tipLine = make('div', 'chart-tip');
+      tipLine.textContent = hint;
+      box.append(svg, tipLine);
+      if (!rows.length) return emptyChart(svg, W, H);
+      let hi = 0, lo = 0;
+      for (const r of rows) { hi = Math.max(hi, r[1]); lo = Math.min(lo, r[1]); }
+      if (hi === lo) hi = 1;
+      const Y = (v) => T + (hi - v) / (hi - lo) * (H - T - B), width = (W - L - R) / rows.length;
+      svg.append(svgNode('line', { x1: L, x2: W - R, y1: Y(0), y2: Y(0), stroke: 'rgba(255,255,255,.09)' }),
+        svgNode('text', { x: L - 8, y: Y(hi) + 7, fill: '#9a9aa3', 'text-anchor': 'end', 'font-size': 22 }, short(hi)));
+      if (lo < 0) svg.append(svgNode('text', { x: L - 8, y: Y(lo) + 7, fill: '#9a9aa3', 'text-anchor': 'end', 'font-size': 22 }, short(lo)));
+      rows.forEach((r, i) => {
+        const bar = svgNode('rect', {
+          x: L + i * width + width * 0.12, y: Math.min(Y(r[1]), Y(0)), width: width * 0.76,
+          height: Math.max(2, Math.abs(Y(r[1]) - Y(0))), fill: r[1] < 0 ? '#ff4d4d' : '#2dffb0', tabindex: 0
+        });
+        const say = () => { tipLine.textContent = r[0] + '   ' + plus(r[1]); };
+        bar.addEventListener('mouseenter', say); bar.addEventListener('focus', say); bar.addEventListener('click', say);
+        svg.append(bar);
+      });
+      svg.append(svgNode('text', { x: L, y: H - 6, fill: '#9a9aa3', 'font-size': 22 }, rows[0][0]),
+        svgNode('text', { x: W - R, y: H - 6, fill: '#9a9aa3', 'text-anchor': 'end', 'font-size': 22 }, rows[rows.length - 1][0]));
+    }
+    function monthly(points) {
+      const lastOf = new Map();
+      for (const [ts, value] of points) {
+        const date = new Date(ts * 1000);
+        lastOf.set(date.getUTCFullYear() + '-' + String(date.getUTCMonth() + 1).padStart(2, '0'), value);
+      }
+      const names = [...lastOf.keys()], out = [];
+      for (let i = 1; i < names.length; i++) out.push([names[i], lastOf.get(names[i]) - lastOf.get(names[i - 1])]);
+      return out.slice(-18);
+    }
+
+    // Profit from the trades already saved by the ledger: no request needed, and
+    // the figures match the Ledger section. Recalculated only when the cache changes.
+    let profitMemo = { sign: '', value: null };
+    function cachedProfit(t) {
+      const cache = readObject(KEY.logs), manual = readObject(KEY.manual);
+      const count = Object.keys(cache).length;
+      if (!count) return null;
+      const sign = count + ':' + JSON.stringify(manual).length + ':' + Math.floor(t / DAY);
+      if (profitMemo.sign === sign) return profitMemo.value;
+      const sells = ledgerRows(Object.values(cache), state.stockMap, manual).rows.filter(row => row.action === 'SELL');
+      const byMonth = new Map();
+      let total = 0, recent = 0, unknown = 0;
+      for (const row of sells) {
+        if (row.profit == null) { unknown++; continue; }
+        total += row.profit;
+        if (row.ts >= t - 30 * DAY) recent += row.profit;
+        const date = new Date(row.ts * 1000);
+        const name = date.getUTCFullYear() + '-' + String(date.getUTCMonth() + 1).padStart(2, '0');
+        byMonth.set(name, (byMonth.get(name) || 0) + row.profit);
+      }
+      const months = [...byMonth.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(-18);
+      profitMemo = { sign, value: { total, recent, unknown, months } };
+      return profitMemo.value;
+    }
+
+    const overview = find('#tsl-overview');
+    const overviewBody = make('div', '');
+    const settingsRow = make('div', 'toolbar track-settings');
+    function choice(labelText, name, options) {
+      const label = make('label', '', labelText), select = document.createElement('select');
+      for (const [value, text] of options) {
+        const option = make('option', '', text);
+        option.value = String(value);
+        select.append(option);
+      }
+      select.value = String(settings()[name]);
+      select.addEventListener('change', () => {
+        const value = name === 'track' ? select.value === 'true' : Number(select.value);
+        GM_setValue(KEY.settings, { ...settings(), [name]: value });
+        // Without Tampermonkey's notices, the browser asks once for permission.
+        if (name === 'step' && value > 0 && typeof GM_notification !== 'function' &&
+            typeof Notification === 'function' && Notification.permission === 'default') Notification.requestPermission();
+        if (name === 'step') GM_setValue(KEY.marks, {});
+        drawTracking();
+      });
+      label.append(select);
+      return label;
+    }
+    settingsRow.append(
+      choice('Tracking', 'track', [[true, 'On'], [false, 'Off']]),
+      choice('Read every', 'every', [[60, '1 minute'], [120, '2 minutes'], [300, '5 minutes']]),
+      choice('Sale alert', 'step', [[0, 'Off'], [0.25, 'Every +0.25%'], [0.5, 'Every +0.50%'], [1, 'Every +1%'], [2, 'Every +2%'], [5, 'Every +5%']]));
+    overview.append(overviewBody);
+    // Key, tracking choices, backup and clearing all live behind the Settings button.
+    const settingsBox = find('#tsl-settings'), settingsToggle = find('#tsl-settings-toggle');
+    settingsBox.prepend(settingsRow);
+    const setSettings = (open) => {
+      settingsBox.hidden = !open;
+      settingsToggle.setAttribute('aria-expanded', String(open));
+      settingsToggle.classList.toggle('active', open);
+    };
+    settingsToggle.addEventListener('click', () => setSettings(settingsBox.hidden));
+    setSettings(!keyInput.value.trim());
+    const sectionButtons = [...page.querySelectorAll('.sec')];
+    const savedSection = String(GM_getValue(KEY.section, 'ledger'));
+    let section = ['overview', 'ledger', 'benefits'].includes(savedSection) ? savedSection : 'ledger';
+    const benefitsBox = find('#tsl-benefits');
+    let benefitFilter = 'all';
+    function trackingProblem() {
+      const state = readObject(KEY.trackState), claim = GM_getValue(KEY.pollLock, null) || {};
+      const key = String(GM_getValue(KEY.api, '')).trim();
+      if (!key) return 'Enter your API key in Settings.';
+      if (pauseMessage()) return pauseMessage();
+      if (claim.denied === keySign(key) && Date.now() < Number(claim.until)) return 'Torn refused this key. Check it in Settings.';
+      if (state.error) return 'Last read failed: ' + state.error;
+      if (!settings().track) return 'Tracking is off. Press Read now, or turn it on in Settings.';
+      return '';
+    }
+    function drawBenefits(note) {
+      try { drawBenefitCards(note); }
+      catch (error) { benefitsBox.replaceChildren(make('div', 'track-note', 'Benefits could not be shown: ' + (error?.message || error))); }
+    }
+    function drawBenefitCards(note) {
+      const data = readObject(KEY.blocks), values = readObject(KEY.payoutValues);
+      const rows = (Array.isArray(data.list) ? data.list : []).filter(r => r && typeof r.a === 'string').map(r => {
+        const info = BENEFITS[r.a] || null;
+        const kind = info ? info[0] : 'passive', days = info ? info[1] : 0;
+        const need = Number(r.need) > 0 ? Number(r.need) : info ? info[2] : 0;
+        const cap = kind === 'passive' ? 1 : 10; // one perk for passive stocks, ten blocks for the rest
+        const held = blocksHeld(Number(r.n) || 0, need, kind, cap);
+        const payFor = (count) => !info ? 'Benefit' : kind === 'cash' ? short(info[3] * count) :
+          kind === 'stat' ? quantity(info[3] * count) + ' ' + info[4] :
+          kind === 'item' ? count + 'x ' + info[3] : info[3];
+        const pay = payFor(Math.max(held, 1));
+        const cycle = r.cycle && typeof r.cycle === 'object' ? r.cycle : null;
+        const ready = Boolean(held && cycle?.ready);
+        const full = held >= cap;
+        const more = full || !(need > 0) ? 0 : (2 ** (held + 1) - 1) * need - (Number(r.n) || 0);
+        const cost = more * (Number(r.p) || 0), worth = payoutValue(r.a, values);
+        // Return on the next block alone: one more payout per cycle against what that block costs.
+        const roi = more > 0 && cost > 0 && worth != null && days > 0 ? worth / days * 365 / cost * 100 : null;
+        return { ...r, kind, days, need, held, cap, pay, cycle, ready, more, cost, roi,
+          nextPay: more > 0 ? payFor(held + 1) : '' };
+      });
+      const ownedRows = rows.filter(r => r.held > 0), readyRows = rows.filter(r => r.ready && r.kind !== 'passive');
+      const tiles = make('div', 'tiles');
+      tiles.append(
+        tile('Blocks owned', quantity(ownedRows.reduce((sum, r) => sum + r.held, 0)), ownedRows.length + ' of ' + rows.length + ' stocks'),
+        tile('Ready to collect', quantity(readyRows.length), readyRows.map(r => r.a).join(' · '), readyRows.length ? 'positive' : ''));
+      const filters = make('div', 'ben-filters');
+      for (const [name, text] of [['all', 'All'], ['owned', 'Owned'], ['ready', 'Ready'], ['unowned', 'Unowned']]) {
+        const button = make('button', 'tab' + (benefitFilter === name ? ' active' : ''), text);
+        button.type = 'button';
+        button.addEventListener('click', () => { benefitFilter = name; drawTracking(); });
+        filters.append(button);
+      }
+      const readNow = make('button', 'tab read-now', 'Read now');
+      readNow.type = 'button';
+      readNow.addEventListener('click', async () => {
+        readNow.disabled = true;
+        readNow.textContent = 'Reading';
+        await trackTick(true);
+        drawTracking();
+      });
+      const readAt = make('span', 'read-at', data.at ? 'Read ' + new Date(data.at * 1000).toLocaleTimeString(undefined,
+        { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }) + ' TCT · ' + rows.length + ' stocks' : '');
+      filters.append(readAt, readNow);
+      note = trackingProblem() || note;
+      // Unowned blocks are ranked by yearly return on the first block; those with no cash value come last.
+      const ranked = benefitFilter === 'unowned';
+      const shown = ranked ?
+        rows.filter(r => !r.held).sort((a, b) => (b.roi ?? -1) - (a.roi ?? -1) || a.cost - b.cost) :
+        (benefitFilter === 'owned' ? ownedRows : benefitFilter === 'ready' ? readyRows : rows)
+          .sort((a, b) => Number(b.ready) - Number(a.ready) || Number(b.held > 0) - Number(a.held > 0) || a.a.localeCompare(b.a));
+      let rank = 0;
+      const grid = make('div', 'ben-grid');
+      for (const r of shown) {
+        const card = make('div', 'card ben' + (r.held ? ' owned' : '') + (ranked ? ' unowned-view' : '') + (r.ready && r.kind !== 'passive' ? ' ready' : ''));
+        const top = make('div', 'ben-top');
+        const status = !r.held ? 'Not owned' :
+          r.kind === 'passive' ? (!r.cycle || r.cycle.ready ? 'Active' :
+            Number.isFinite(r.cycle.progress) && r.cycle.frequency > 0 ? r.cycle.progress + ' / ' + r.cycle.frequency + ' days' : 'Pending') :
+          r.ready ? 'Ready' :
+          r.cycle && Number.isFinite(r.cycle.progress) && r.cycle.frequency > 0 ? r.cycle.progress + ' / ' + r.cycle.frequency + ' days' : 'Held';
+        const place = ranked && r.roi != null ? '#' + (++rank) : '';
+        top.append(make('b', '', r.a), make('span', 'badge' + (status === 'Ready' ? ' go' : place ? ' rank' : status === 'Not owned' ? ' off' : ''), place || status));
+        card.append(top, make('div', 'ben-pay', r.held ? r.pay : '—'),
+          make('small', '', (r.kind === 'passive' ? 'Passive' : 'Every ' + r.days + ' days') + ' · ' + r.held + '/' + r.cap + ' owned'));
+        if (r.more > 0) {
+          const next = make('div', 'ben-next');
+          const price = make('div', ''), gives = make('div', '');
+          price.append(make('small', '', r.held ? 'Next block' : 'First block'), make('b', '', short(r.cost)));
+          gives.append(make('small', '', 'Pays'), make('b', '', r.nextPay));
+          next.append(price, gives);
+          card.append(next, make('small', '', quantity(r.more) + ' shares' +
+            (r.roi != null ? ' · ' + r.roi.toFixed(r.roi < 10 ? 2 : 1) + '% a year' : r.kind === 'passive' ? '' : ' · no cash value')));
+        }
+        grid.append(card);
+      }
+      if (!shown.length) grid.append(make('div', 'note', data.at ? 'Nothing to show here' : 'Collecting data'));
+      benefitsBox.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, filters, grid);
+    }
+    function drawTracking() {
+      if (section === 'ledger') return;
+      const track = trackData(), live = liveData(), t = now();
+      const hasKey = Boolean(String(GM_getValue(KEY.api, '')).trim());
+      const note = !hasKey ? 'Enter your API key to start tracking.' :
+        !settings().track ? 'Tracking is off.' :
+        t - track.noAccess < 6 * 3600 ? 'Your key cannot read networth and personalstats. Add them to your Custom key, or use Full Access.' :
+        !track.done && track.queue ? 'Loading history: ' + Math.max(0, Math.max(track.total, 53, track.queue.length) - track.queue.length) +
+          ' of ' + Math.max(track.total, 53, track.queue.length) + ' dates' :
+        !track.done ? 'Loading history' : '';
+      if (section === 'benefits') return drawBenefits(note && !/^Loading history/.test(note) ? note : '');
+      if (section === 'overview') {
+        const worth = track.N.length ? track.N[track.N.length - 1][1] : null, worthThen = valueAt(track.N, t - 30 * DAY);
+        const stocks = live.length ? live[live.length - 1][1] : null, stocksThen = valueAt(live, t - DAY);
+        const profit = track.p.length ? track.p[track.p.length - 1][1] : null, profitThen = valueAt(track.p, t - 30 * DAY);
+        const worthMove = worth != null && worthThen != null ? worth - worthThen : null;
+        const stocksMove = stocks != null && stocksThen != null ? stocks - stocksThen : null;
+        const cached = cachedProfit(t);
+        const profitMove = cached ? cached.recent : profit != null && profitThen != null ? profit - profitThen : null;
+        const profitAll = cached ? cached.total : profit;
+        const other = worthMove != null && profitMove != null ? worthMove - profitMove : null;
+        const tiles = make('div', 'tiles');
+        tiles.append(
+          tile('Networth', short(worth), worthMove == null ? '' : plus(worthMove) + ' in 30 days', '', tone(worthMove)),
+          tile('Stocks', short(stocks), stocksMove == null ? '' : plus(stocksMove) + ' in 24 hours', '', tone(stocksMove)),
+          tile('Stock profit, 30 days', profitMove == null ? '—' : plus(profitMove), profitAll == null ? '' : 'All time ' + plus(profitAll), tone(profitMove)),
+          tile('Outside stocks, 30 days', other == null ? '—' : plus(other), other == null ? '' : 'Networth change less stock profit', tone(other)));
+        const worthPanel = panel('Networth');
+        lineChart(worthPanel, track.N, '#ff3b4e', dayText, 260);
+        const pair = make('div', 'pair'), livePanel = panel('Stocks, live'), monthPanel = panel('Stock profit each month');
+        const soldPanel = panel('Profit if sold now');
+        lineChart(livePanel, live.filter(p => p[0] >= t - 2 * DAY), '#2dffb0', timeText, 320);
+        lineChart(soldPanel, soldData().filter(p => p[0] >= t - 7 * DAY), '#ff3b4e', timeText, 320);
+        barChart(monthPanel, cached ? cached.months : monthly(track.p), 260,
+          cached?.unknown ? cached.unknown + (cached.unknown === 1 ? ' sale' : ' sales') + ' without a buy price not counted' : '');
+        pair.append(livePanel, soldPanel);
+        const holdPanel = panel('Current holdings'), holdings = readObject(KEY.liveHold);
+        const list = (Array.isArray(holdings.list) ? holdings.list.filter(h => h && Number.isFinite(h.v) && Number.isFinite(h.n)) : [])
+          .map(h => ({ ...h, id: String(h.id || h.a) }));
+        const holdRow = (cells, className) => {
+          const line = make('div', 'hold-row' + (className ? ' ' + className : ''));
+          for (const cell of cells) line.append(typeof cell === 'string' ? make('span', '', cell) : make('span', cell[1], cell[0]));
+          return line;
+        };
+        if (!list.length) holdPanel.append(make('div', 'note', holdings.at ? 'No stocks held' : 'Collecting data'));
+        else {
+          holdPanel.append(holdRow(['Stock', 'Shares', 'Bought', 'Value', 'If sold', 'Block'], 'head'));
+          const ignored = readObject(KEY.excluded);
+          const ordered = [...list].sort((a, b) => Boolean(ignored[a.id]) - Boolean(ignored[b.id]));
+          // What a sale would pay right now, after Torn's 0.10% sell fee (same sums as the ledger).
+                    let sumValue = 0, sumGain = 0, uncosted = 0, counted = 0;
+          for (const h of ordered) {
+            const off = Boolean(ignored[h.id]);
+            const gain = h.c == null ? null : saleNet(h.p, h.n) - h.c;
+            if (!off) {
+              counted++;
+              sumValue += h.v;
+              if (gain == null) uncosted++; else sumGain += gain;
+            }
+            const line = holdRow([String(h.a), quantity(h.n), h.c == null ? '—' : currency(h.c / h.n, 2), short(h.v),
+              gain == null ? '—' : [plus(gain), off ? '' : tone(gain)]], off ? 'ignored' : '');
+            line.firstChild.append(make('small', '', currency(h.p, 2)));
+            // Narrow screens show the share count in short form so the row keeps its shape.
+            line.children[1].replaceChildren(make('span', 'full', quantity(h.n)), make('span', 'compact', short(h.n).replace('$', '')));
+            const toggle = document.createElement('input');
+            toggle.type = 'checkbox';
+            toggle.checked = off;
+            toggle.dataset.tip = 'Tick if this holding is a benefit block, not trading money';
+            toggle.setAttribute('aria-label', 'Block benefit: ' + h.a + ' ' + quantity(h.n));
+            toggle.addEventListener('change', () => {
+              const saved = readObject(KEY.excluded);
+              if (toggle.checked) saved[h.id] = true; else delete saved[h.id];
+              GM_setValue(KEY.excluded, saved);
+              hideTip();
+              render();
+              drawTracking();
+            });
+            line.append(toggle);
+            holdPanel.append(line);
+          }
+          const skipped = ordered.length - counted;
+          holdPanel.append(holdRow(['Total', '', '', short(sumValue), '', ''], 'total'));
+          const sold = make('div', 'sold-now');
+          const label = make('div', '');
+          label.append(make('b', '', 'Total profit if sold now'), make('small', '', 'After the 0.10% sell fee' +
+            (uncosted ? ' · ' + uncosted + (uncosted === 1 ? ' holding' : ' holdings') + ' without a buy price not counted' : '') +
+            (skipped ? ' · ' + skipped + (skipped === 1 ? ' block' : ' blocks') + ' left out' : '')));
+          sold.append(label, make('strong', uncosted === counted ? '' : tone(sumGain), uncosted === counted ? '—' : plus(sumGain)));
+          holdPanel.append(sold, make('div', 'chart-tip', 'Read ' + new Date(holdings.at * 1000).toLocaleTimeString(undefined,
+            { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }) + ' TCT'));
+        }
+        overviewBody.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, holdPanel, pair, worthPanel, monthPanel);
+      }
+    }
+    function showSection(name) {
+      section = name;
+      GM_setValue(KEY.section, name);
+      for (const button of sectionButtons) button.classList.toggle('active', button.dataset.section === name);
+      for (const part of page.querySelectorAll('.ledger-part')) part.hidden = name !== 'ledger';
+      overview.hidden = name !== 'overview';
+      benefitsBox.hidden = name !== 'benefits';
+      drawTracking();
+    }
+    // Trades brought in by a read: extend a view that runs up to the present, then redraw.
+    onNewTrades = () => {
+      if (!page.isConnected) return;
+      if (state.view && state.view.to >= now() - 2 * DAY) state.view = { ...state.view, to: Math.max(state.view.to, now()) };
+      render();
+      drawTracking();
+    };
+    for (const button of sectionButtons) button.addEventListener('click', () => showSection(button.dataset.section));
+    showSection(section);
+    // Redraws from saved data only; the readings themselves come from the tracking timer.
+    setInterval(() => { if (page.isConnected && !document.hidden) drawTracking(); }, 30000);
+
     page.appendChild(tip);
     return page;
+  }
+
+  // ---------- Tracking (stock value, networth and stock profit over time) ----------
+  // API only. While any Torn page is open, one tab reads your stock value about
+  // once a minute and your networth and stock profit once an hour. Nothing is
+  // requested from torn.com pages. Everything is saved in Tampermonkey storage.
+  const TRACK_CHECK = 15000;   // ms between checks of whether a read is due
+  const TRACK_STALE = 150000;  // ms before another tab's tracking claim is ignored
+  const TRACK_BUILD = 8;       // raised when the saved readings change; older tabs then hand over
+  const TRACK_DENIED = new Set([1, 2, 10, 13, 16, 18]); // key problems: stop until the key changes
+  const dayStart = (t) => t - (t % DAY);
+  const pairs = (value) => Array.isArray(value) ?
+    value.filter(p => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])) : [];
+  const liveData = () => pairs(GM_getValue(KEY.live, []));
+  const soldData = () => pairs(GM_getValue(KEY.sold, []));
+  function settings() {
+    const s = readObject(KEY.settings);
+    return {
+      track: s.track !== false,
+      every: [60, 120, 300].includes(Number(s.every)) ? Number(s.every) : 60,
+      step: [0.25, 0.5, 1, 2, 5].includes(Number(s.step)) ? Number(s.step) : 0
+    };
+  }
+  // What a sale pays after Torn's 0.10% sell fee (same sums as the ledger).
+  const saleNet = (price, shares) => { const gross = Math.round(price * 100) * shares / 100; return Math.floor(gross - Math.ceil(gross * 0.001)); };
+  // Adds a reading when the value changed (or every 10 minutes). Keeps every
+  // reading for a day, then one an hour for 60 days.
+  function addReading(name, t, value) {
+    let list = pairs(GM_getValue(name, []));
+    const last = list[list.length - 1];
+    if (last && last[1] === value && t - last[0] < 600) return;
+    list.push([t, value]);
+    if (list.length > 3000) {
+      const seen = new Set();
+      list = list.filter(([ts]) => {
+        if (ts >= t - DAY) return true;
+        if (ts < t - 60 * DAY) return false;
+        const hour = Math.floor(ts / 3600);
+        if (seen.has(hour)) return false;
+        seen.add(hour);
+        return true;
+      });
+    }
+    GM_setValue(name, list);
+  }
+  function notify(title, text) {
+    try {
+      if (typeof GM_notification === 'function') GM_notification({ title, text, timeout: 20000 });
+      else if (typeof Notification === 'function' && Notification.permission === 'granted') new Notification(title, { body: text });
+    } catch {}
+  }
+  // Sale alerts: one notice each time a purchase's profit-if-sold passes the next
+  // step (for example every +0.50%). A step is only repeated after a real dip.
+  function saleAlerts(held, step) {
+    const marks = readObject(KEY.marks), next = {}, hits = [];
+    for (const h of held) {
+      if (h.c == null || !(h.c > 0)) continue;
+      const gain = saleNet(h.p, h.n) - h.c;
+      const level = Math.floor(gain / h.c * 100 / step + 1e-9);
+      let mark = Number(marks[h.id]) || 0;
+      if (level > mark && level >= 1) {
+        mark = level;
+        hits.push(h.a + ' ' + quantity(h.n) + ' shares +' + (level * step).toFixed(2) + '% (' + (gain > 0 ? '+' : '') + currency(gain) + ')');
+      } else if (level < mark - 1) mark = Math.max(0, level + 1);
+      next[h.id] = mark;
+    }
+    GM_setValue(KEY.marks, next);
+    if (hits.length) notify('Stock Ledger: sale milestone', hits.join(' · ') + ' if sold now, after the fee');
+  }
+  function trackData() {
+    const t = readObject(KEY.track);
+    return {
+      N: pairs(t.N), p: pairs(t.p), nw: t.nw && typeof t.nw === 'object' ? t.nw : null,
+      hourAt: Number(t.hourAt) || 0, queue: Array.isArray(t.queue) ? t.queue.filter(Number.isSafeInteger) : null,
+      done: Boolean(t.done), noAccess: Number(t.noAccess) || 0, total: Number(t.total) || 0
+    };
+  }
+  const keySign = (key) => key.length + ':' + [...key].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
+  const netProfit = (s) => (Number(s?.stockprofits) || 0) - (Number(s?.stocklosses) || 0) - (Number(s?.stockfees) || 0);
+  function upsert(list, ts, value) {
+    const at = list.findIndex(p => p[0] === ts);
+    if (at >= 0) list[at] = [ts, value];
+    else { list.push([ts, value]); list.sort((a, b) => a[0] - b[0]); }
+  }
+  // v1 calls send the key in the header, with the same query fallback as the stock-names call.
+  async function v1(key, path, params) {
+    const keyInQuery = Boolean(GM_getValue(KEY.v1Query, false));
+    try {
+      return await apiJSON(path, params, () => {}, { key, keyInQuery });
+    } catch (error) {
+      if (keyInQuery || !(error instanceof ApiError) || (error.code !== 1 && error.code !== 2)) throw error;
+      const data = await apiJSON(path, params, () => {}, { key, keyInQuery: true });
+      GM_setValue(KEY.v1Query, true);
+      return data;
+    }
+  }
+
+  // Benefit blocks. Payouts are fixed by Torn; the share requirement is read from
+  // the API when available and falls back to this table. kind: cash ($ per block),
+  // stat (amount of a bar or points per block), item (one per block), passive (a perk).
+  const BENEFITS = {
+    ASS: ['item', 7, 1000000, 'Six Pack of Alcohol', ['six','pack','alcohol']], BAG: ['item', 7, 3000000, 'Ammunition Pack', ['ammunition','pack']],
+    CNC: ['cash', 31, 7500000, 80000000], EWM: ['item', 7, 1000000, 'Box of Grenades', ['box','grenades']],
+    ELT: ['passive', 0, 5000000, '10% home upgrade discount'], EVL: ['stat', 7, 100000, 1000, 'Happy'],
+    FHG: ['item', 7, 2000000, 'FHC', ['feathery','coupon']], GRN: ['cash', 31, 500000, 4000000], CBD: ['stat', 7, 350000, 50, 'Nerve'],
+    HRG: ['item', 31, 10000000, 'Random Property'], IIL: ['passive', 0, 1000000, '50% virus coding time reduction'],
+    IOU: ['cash', 31, 3000000, 12000000], IST: ['passive', 0, 100000, 'Free education courses'],
+    LAG: ['item', 7, 750000, 'Lawyer Business Card', ['lawyer','business','card']], LOS: ['passive', 0, 7500000, '25% mission credits and money boost'],
+    LSC: ['item', 7, 500000, 'Lottery Voucher', ['lottery','voucher']], MCS: ['stat', 7, 350000, 100, 'Energy', 10],
+    MSG: ['passive', 0, 300000, 'Free classified advertising'], MUN: ['item', 7, 5000000, 'Six Pack of Energy Drink', ['six','pack','energy']],
+    PRN: ['item', 7, 1000000, 'Erotic DVD', ['erotic','dvd']], PTS: ['stat', 7, 10000000, 100, 'Points'], SYM: ['item', 7, 500000, 'Drug Pack', ['drug','pack']],
+    SYS: ['passive', 0, 3000000, 'Advanced Firewall'], TCP: ['passive', 0, 1000000, 'Company sales boost'],
+    TMI: ['cash', 31, 6000000, 25000000], TGP: ['passive', 0, 2500000, 'Company advertising boost'],
+    TCT: ['cash', 31, 100000, 1000000], TSB: ['cash', 31, 3000000, 50000000], TCC: ['item', 31, 7500000, 'Clothing Cache', ['clothing','cache']],
+    THS: ['item', 7, 150000, 'Box of Medical Supplies', ['box','medical','supplies']], TCI: ['passive', 0, 1500000, '10% bank interest bonus'],
+    TCM: ['passive', 0, 1000000, '10% racing skill boost'], WSU: ['passive', 0, 1000000, '10% education course time reduction'],
+    WLT: ['passive', 0, 9000000, 'Private jet access'], YAZ: ['passive', 0, 1000000, 'Free banner advertising']
+  };
+  // Blocks held: each extra block of an active stock costs double the one before
+  // (totals of 1x, 3x, 7x, 15x the first block). Passive perks only ever count once.
+  function blocksHeld(shares, need, kind, cap) {
+    if (!(need > 0) || !(shares >= need)) return 0;
+    if (kind === 'passive') return 1;
+    let held = 0;
+    while (held < (cap || 30) && shares >= (2 ** (held + 1) - 1) * need) held++;
+    return held;
+  }
+
+  // What one block's payout is worth in cash, for ranking by return. Cash payouts
+  // are fixed; item payouts use Torn's own market value for the item (read from the
+  // API once an hour). Perks, bars and random properties have no cash value.
+  function payoutValue(acronym, values) {
+    const info = BENEFITS[acronym];
+    if (!info) return null;
+    if (info[0] === 'cash') return info[3];
+    if (info[0] === 'item') return Number(values?.items?.[acronym]) > 0 ? Number(values.items[acronym]) : null;
+    if (info[0] === 'stat' && info[4] === 'Points') return Number(values?.point) > 0 ? info[3] * Number(values.point) : null;
+    return null;
+  }
+  async function readPayoutValues(key, t) {
+    const saved = readObject(KEY.payoutValues);
+    if (t - (Number(saved.at) || 0) < 3600) return;
+    const out = { at: t, items: {}, point: Number(saved.point) || 0 };
+    const data = await v1(key, '/torn/', { selections: 'items' });
+    const names = Object.values(data?.items && typeof data.items === 'object' ? data.items : {})
+      .map(item => ({ name: String(item?.name || '').toLowerCase(), value: Number(item?.market_value) || 0 }));
+    for (const [acronym, info] of Object.entries(BENEFITS)) {
+      if (info[0] !== 'item' || !Array.isArray(info[4])) continue;
+      const match = names.filter(item => info[4].every(word => item.name.includes(word)))
+        .sort((a, b) => a.name.length - b.name.length)[0];
+      if (match?.value > 0) out.items[acronym] = match.value;
+    }
+    try {
+      const pawn = await v1(key, '/torn/', { selections: 'pawnshop' });
+      if (Number(pawn?.pawnshop?.points_value) > 0) out.point = Number(pawn.pawnshop.points_value);
+    } catch (error) { if (!(error instanceof ApiError)) throw error; }
+    GM_setValue(KEY.payoutValues, out);
+  }
+
+  // Set by the ledger page so it can redraw when a read brings in new trades.
+  let onNewTrades = null;
+  let logDeniedUntil = 0;
+  // New trades since the last date already checked: one call per read, usually
+  // empty. The first full import is still started from the Ledger.
+  async function readNewTrades(key, t) {
+    const checked = coverage();
+    if (!checked.length || Date.now() < logDeniedUntil) return;
+    const from = Math.max(...checked.map(pair => Number(pair[1]) || 0)) + 1;
+    if (!(from > 1) || from > t || !acquireLock()) return;
+    try {
+      const result = await importRange(key, from, t, () => {});
+      if (result.added && onNewTrades) onNewTrades();
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 16) logDeniedUntil = Date.now() + 6 * 3600000;
+      // Anything else (a dropped connection, an incomplete page) is simply tried again on the next read.
+    } finally {
+      releaseLock();
+    }
+  }
+
+  let tracking = false;
+  // force: a read the user asked for (the Read now button); skips the wait between reads.
+  async function trackTick(force = false) {
+    if (tracking || lockHeld || activeAbort) return;
+    const key = String(GM_getValue(KEY.api, '')).trim();
+    if (!/^[A-Za-z0-9]{16}$/.test(key) || pauseMessage()) return;
+    const set = settings();
+    if (!set.track && !force) return;
+    const claim = GM_getValue(KEY.pollLock, null) || {};
+    const age = Date.now() - (Number(claim.ts) || 0);
+    if (!force) {
+      if (age < set.every * 1000 - 5000) return;
+      if (claim.owner && claim.owner !== TAB_ID && (Number(claim.build) || 0) >= TRACK_BUILD &&
+          age < Math.max(TRACK_STALE, set.every * 2500)) return;
+      if (claim.denied === keySign(key) && Date.now() < Number(claim.until)) return;
+    }
+    GM_setValue(KEY.pollLock, { owner: TAB_ID, ts: Date.now(), build: TRACK_BUILD });
+    tracking = true;
+    try {
+      const t = now();
+      const market = await v1(key, '/torn/', { selections: 'stocks' });
+      const mine = await v1(key, '/user/', { selections: 'stocks' });
+      let value = 0;
+      const held = [], owned = {};
+      const marketById = {};
+      for (const [key, info] of Object.entries(market?.stocks && typeof market.stocks === 'object' ? market.stocks : {})) {
+        marketById[String(info?.stock_id ?? key)] = info;
+      }
+      for (const [key, stock] of Object.entries(mine?.stocks && typeof mine.stocks === 'object' ? mine.stocks : {})) {
+        // Torn's own stock_id identifies the stock, exactly as the Ledger's Holdings tab does.
+        const id = String(stock?.stock_id ?? key);
+        const info = marketById[id];
+        const price = Number(info?.current_price);
+        const shares = Number(stock?.total_shares);
+        if (shares > 0) {
+          // Torn's own cycle record for this stock (field names differ between API versions).
+          const cycle = stock?.dividend || stock?.benefit || stock?.bonus || null;
+          owned[id] = { n: shares, cycle: cycle && typeof cycle === 'object' ? {
+            ready: Number(cycle.ready ?? cycle.available) > 0, progress: Number(cycle.progress),
+            frequency: Number(cycle.frequency), increment: Number(cycle.increment) } : null };
+        }
+        if (!(price > 0) || !(shares > 0)) continue;
+        value += price * shares;
+        // One line per purchase, as Torn records them: each has its own shares, buy price and date.
+        const name = String(info?.acronym || id).slice(0, 12);
+        let listed = 0;
+        for (const [txid, purchase] of Object.entries(stock?.transactions && typeof stock.transactions === 'object' ? stock.transactions : {})) {
+          const bought = Number(purchase?.bought_price), count = Number(purchase?.shares), time = Number(purchase?.time_bought);
+          if (!(count > 0) || !/^[A-Za-z0-9_-]{1,40}$/.test(String(txid))) continue;
+          listed += count;
+          held.push({ id: id + ':' + txid, a: name, n: count, p: price, v: price * count,
+            c: bought > 0 ? bought * count : null, t: Number.isSafeInteger(time) && time > 0 ? time : 0 });
+        }
+        if (shares - listed > 0) held.push({ id: id + ':rest', a: name, n: shares - listed, p: price, v: price * (shares - listed), c: null, t: 0 });
+      }
+      held.sort((a, b) => a.a.localeCompare(b.a) || a.t - b.t);
+      GM_setValue(KEY.liveHold, { at: t, list: held });
+      // Every stock with its block size, plus what you hold of it, for the Benefits section.
+      GM_setValue(KEY.blocks, { at: t, list: Object.entries(marketById)
+        .map(([id, info]) => ({
+          a: String(info?.acronym || id).slice(0, 12), name: String(info?.name || '').slice(0, 60),
+          p: Number(info?.current_price) || 0, need: Number(info?.benefit?.requirement) || 0,
+          n: owned[id]?.n || 0, cycle: owned[id]?.cycle || null
+        })) });
+      GM_setValue(KEY.trackState, { at: t, ok: true });
+      await readNewTrades(key, t);
+      // Payout values are extra: a key without torn → items simply shows no return figures.
+      try { await readPayoutValues(key, t); } catch (error) { if (!(error instanceof ApiError)) throw error; }
+      addReading(KEY.live, t, value);
+      // Purchases marked as benefit blocks stay out of the sold-now total and the alerts.
+      // This is the same list the Ledger's Holdings tab uses, so marking in either place counts in both.
+      const ignored = readObject(KEY.excluded);
+      const trading = held.filter(h => !ignored[h.id]);
+      const costed = trading.filter(h => h.c != null);
+      if (costed.length) addReading(KEY.sold, t, costed.reduce((sum, h) => sum + saleNet(h.p, h.n) - h.c, 0));
+      if (set.step > 0) saleAlerts(trading, set.step);
+
+      const track = trackData();
+      if (t - track.noAccess < 6 * 3600) return;
+      try {
+        if (t - track.hourAt >= 3600) {
+          const worth = await v1(key, '/user/', { selections: 'networth' });
+          const total = Number(worth?.networth?.total);
+          if (Number.isFinite(total)) {
+            upsert(track.N, dayStart(t), total);
+            track.nw = Object.fromEntries(Object.entries(worth.networth).filter(([, v]) => typeof v === 'number'));
+          }
+          const stats = await v1(key, '/user/', { selections: 'personalstats', stat: 'stockprofits,stocklosses,stockfees' });
+          if (stats?.personalstats) upsert(track.p, dayStart(t), netProfit(stats.personalstats));
+          track.hourAt = t;
+        }
+        // Past values are loaded once, a few dates per read, so the key's limit is barely touched.
+        if (!track.done) {
+          if (!track.queue) {
+            const today = dayStart(t), date = new Date(today * 1000);
+            track.queue = [];
+            for (let i = 1; i <= 30; i++) track.queue.push(today - i * DAY);
+            for (let i = 0; i < 24; i++) {
+              const month = Math.floor(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - i, 1) / 1000);
+              if (month < today - 30 * DAY) track.queue.push(month);
+            }
+            track.total = track.queue.length;
+          }
+          for (let i = 0; i < 15 && track.queue.length; i++) {
+            const ts = track.queue[0];
+            const past = await v1(key, '/user/', {
+              selections: 'personalstats', stat: 'networth,stockprofits,stocklosses,stockfees', timestamp: ts
+            });
+            track.queue.shift();
+            const s = past?.personalstats || {};
+            if (Number(s.networth) || Number(s.stockprofits)) {
+              upsert(track.N, ts, Number(s.networth) || 0);
+              upsert(track.p, ts, netProfit(s));
+            }
+            GM_setValue(KEY.track, track); // saved per date, so leaving the page loses nothing
+          }
+          if (!track.queue.length) track.done = true;
+        }
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        if (error.code === 16) track.noAccess = t;
+        else if (!track.done && track.queue?.length) track.queue.shift(); // a date Torn cannot serve
+      } finally {
+        GM_setValue(KEY.track, track);
+      }
+    } catch (error) {
+      GM_setValue(KEY.trackState, { at: now(), error: String(error?.message || error).slice(0, 200) });
+      if (error instanceof ApiError && TRACK_DENIED.has(error.code)) {
+        GM_setValue(KEY.pollLock, { owner: null, ts: Date.now(), build: TRACK_BUILD, denied: keySign(key), until: Date.now() + 6 * 3600000 });
+      }
+    } finally {
+      tracking = false;
+    }
+  }
+  function startTracking() {
+    window.addEventListener('pagehide', () => {
+      const claim = GM_getValue(KEY.pollLock, null);
+      if (claim?.owner === TAB_ID) GM_setValue(KEY.pollLock, { ...claim, owner: null });
+    });
+    setTimeout(() => trackTick(), 4000);
+    setInterval(() => trackTick(), TRACK_CHECK);
   }
 
   // Adds the ledger link next to TornTools' stock value when present,
@@ -1822,5 +2758,6 @@
     mount();
   }
 
+  startTracking();
   start();
 })();

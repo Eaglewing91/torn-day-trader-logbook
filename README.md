@@ -1,7 +1,7 @@
 # Torn Stock Ledger
 
 **Stock trade history and profit tracking for Torn**  
-Version **1.5.1** · Created by **Eaglewing [571041]**
+Version **1.6.0** · Created by **Eaglewing [571041]**
 
 Torn Stock Ledger is the newly developed, fully working release of **Torn Day Trader Logbook (Experimental)**. It gives your stock trades a dedicated page within Torn, with a clear view of buying costs, selling fees and profit.
 
@@ -23,6 +23,9 @@ Already using the userscript? Click **Backup** on the ledger page in Torn, then 
 
 ## What it does
 
+- **Overview:** stock value, profit and networth charts, plus your current holdings with profit if sold now after the sell fee.
+- **Benefits:** every benefit block, what you own, what the next block costs and pays, and unowned blocks ranked by yearly return.
+- **Tracking and sale alerts:** while a Torn page is open, reads your stocks and new trades about once a minute through the API, with optional notifications at profit milestones.
 - Displays BUY and SELL trades on a dedicated Torn URL, with no floating panel.
 - Loads the last **7, 14 or 30 days**, a **From / To** date range, or **Full History**.
 - Shows a progress bar while importing full history, starting from your account creation date.
@@ -34,7 +37,7 @@ Already using the userscript? Click **Backup** on the ledger page in Torn, then 
 
 ## Getting started
 
-1. Enter a Torn API key on the ledger page: a **Custom key** with **user → log, profile, stocks** and **torn → stocks** (recommended; **stocks** is only needed for the Holdings tab), or a Full Access key. You can use **Test Key** to check it, and **ToS** to see how the key is used. On TornPDA your key is filled in for you.
+1. Enter a Torn API key on the ledger page: a **Custom key** with **user → log, profile, stocks, networth, personalstats** and **torn → stocks, items, pawnshop** (recommended; the Ledger itself only needs **log**, **profile** and **torn → stocks**), or a Full Access key. You can use **Test Key** to check it, and **ToS** to see how the key is used. On TornPDA your key is filled in for you.
 2. Choose **7D**, **14D**, **30D**, or both **From** and **To** dates. Choose **Full History** to retrieve all available account history with one click.
 3. Select a trade to see its full breakdown. Use **Refresh** to update the selected range.
 
