@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.3 — 2026-12-15
+
+### New
+- **Stocks, live history:** the 1M and 1Y views now start with Torn's own record of your stock value (daily for the last month, every two weeks before that), then carry on with the script's readings. It loads once over a few reads, with no change to key access.
+
+### Changed
+- The 48H / 1M / 1Y buttons now sit on the **Stocks, live** chart only. **Profit if sold now** is back to its 7-day view.
+
 ## 1.6.2 — 2026-12-15
 
 ### New

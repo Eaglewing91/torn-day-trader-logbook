@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Ledger
 // @namespace    https://github.com/Eaglewing91
-// @version      1.6.2
+// @version      1.6.3
 // @author       Eaglewing [571041]
 // @homepageURL  https://github.com/Eaglewing91/torn-day-trader-logbook
 // @updateURL    https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js
@@ -1848,7 +1848,7 @@
     function backup() {
       const logs = Object.values(readObject(KEY.logs));
       const tracked = trackData();
-      const tracking = { live: liveData(), sold: soldData(), N: tracked.N, p: tracked.p, nw: tracked.nw };
+      const tracking = { live: liveData(), sold: soldData(), N: tracked.N, p: tracked.p, S: tracked.S, nw: tracked.nw };
       if (!logs.length && !tracking.live.length && !tracking.N.length) {
         setStatus('Nothing to back up yet. Import some trades first.');
         return;
@@ -1957,6 +1957,7 @@
           const track = trackData();
           merge(track.N, data.tracking.N);
           merge(track.p, data.tracking.p);
+          if (data.tracking.S) merge(track.S, data.tracking.S);
           GM_setValue(KEY.track, track);
 
         }
@@ -2334,6 +2335,9 @@
         const pair = make('div', 'pair'), livePanel = panel('Stocks, live'), monthPanel = panel('Stock profit each month');
         const soldPanel = panel('Profit if sold now');
         const span = settings().span, spanText = span > 2 ? dayText : timeText;
+        // Longer views start with Torn's own daily record, then carry on with the script's readings.
+        const liveFrom = live.length ? live[0][0] : t;
+        const liveSpan = (span > 2 ? track.S.filter(p => p[0] < liveFrom) : []).concat(live).filter(p => p[0] >= t - span * DAY);
         const ranges = make('div', 'ben-filters chart-range');
         for (const [days, text] of [[2, '48H'], [30, '1M'], [365, '1Y']]) {
           const button = make('button', 'tab' + (span === days ? ' active' : ''), text);
@@ -2341,8 +2345,9 @@
           button.addEventListener('click', () => { GM_setValue(KEY.settings, { ...settings(), span: days }); drawTracking(); });
           ranges.append(button);
         }
-        lineChart(livePanel, live.filter(p => p[0] >= t - span * DAY), '#2dffb0', spanText, 320);
-        lineChart(soldPanel, soldData().filter(p => p[0] >= t - span * DAY), '#ff3b4e', spanText, 320);
+        livePanel.append(ranges);
+        lineChart(livePanel, liveSpan, '#2dffb0', spanText, 320);
+        lineChart(soldPanel, soldData().filter(p => p[0] >= t - 7 * DAY), '#ff3b4e', timeText, 320);
         barChart(monthPanel, cached ? cached.months : monthly(track.p), 260,
           cached?.unknown ? cached.unknown + (cached.unknown === 1 ? ' sale' : ' sales') + ' without a buy price not counted' : '');
         pair.append(livePanel, soldPanel);
@@ -2401,7 +2406,7 @@
           holdPanel.append(sold, make('div', 'chart-tip', 'Read ' + new Date(holdings.at * 1000).toLocaleTimeString(undefined,
             { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }) + ' TCT'));
         }
-        overviewBody.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, holdPanel, ranges, pair, worthPanel, monthPanel);
+        overviewBody.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, holdPanel, pair, worthPanel, monthPanel);
       }
     }
     let playTimer = 0;
@@ -2505,7 +2510,8 @@
   function trackData() {
     const t = readObject(KEY.track);
     return {
-      N: pairs(t.N), p: pairs(t.p), nw: t.nw && typeof t.nw === 'object' ? t.nw : null,
+      N: pairs(t.N), p: pairs(t.p), S: pairs(t.S), sDone: Boolean(t.sDone),
+      sq: Array.isArray(t.sq) ? t.sq.filter(Number.isSafeInteger) : null, nw: t.nw && typeof t.nw === 'object' ? t.nw : null,
       hourAt: Number(t.hourAt) || 0, queue: Array.isArray(t.queue) ? t.queue.filter(Number.isSafeInteger) : null,
       done: Boolean(t.done), noAccess: Number(t.noAccess) || 0, total: Number(t.total) || 0
     };
@@ -2730,6 +2736,28 @@
             GM_setValue(KEY.track, track); // saved per date, so leaving the page loses nothing
           }
           if (!track.queue.length) track.done = true;
+        } else if (!track.sDone) {
+          // Past stock value for the longer chart views: daily for a month, then every two weeks for a year.
+          if (!track.sq) {
+            const today = dayStart(t);
+            track.sq = [];
+            for (let i = 1; i <= 30; i++) track.sq.push(today - i * DAY);
+            for (let i = 44; i <= 365; i += 14) track.sq.push(today - i * DAY);
+          }
+          for (let i = 0; i < 15 && track.sq.length; i++) {
+            const ts = track.sq[0];
+            let past = null;
+            try {
+              past = await v1(key, '/user/', { selections: 'personalstats', stat: 'networthstockmarket', timestamp: ts });
+            } catch (error) {
+              if (!(error instanceof ApiError) || error.code === 16 || error.code === 5) throw error;
+            }
+            track.sq.shift();
+            const value = Number(past?.personalstats?.networthstockmarket);
+            if (value > 0) upsert(track.S, ts, value);
+            GM_setValue(KEY.track, track);
+          }
+          if (!track.sq.length) track.sDone = true;
         }
       } catch (error) {
         if (!(error instanceof ApiError)) throw error;
