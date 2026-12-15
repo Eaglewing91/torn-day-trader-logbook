@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.2 — 2026-12-15
+
+### New
+- **Chart ranges:** the **Stocks, live** and **Profit if sold now** charts can be switched between **48H**, **1M** and **1Y**. The choice is remembered.
+
+### Changed
+- Readings are now kept for a year: every reading for a day, one an hour for 60 days, then one a day. Older versions dropped them after 60 days, so the 1Y view fills in over time.
+
+### Not changed
+- No change to the API calls, key access, tracking or the Ledger maths.
+
 ## 1.6.1 — 2026-12-14
 
 ### New

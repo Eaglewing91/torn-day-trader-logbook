@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Ledger
 // @namespace    https://github.com/Eaglewing91
-// @version      1.6.1
+// @version      1.6.2
 // @author       Eaglewing [571041]
 // @homepageURL  https://github.com/Eaglewing91/torn-day-trader-logbook
 // @updateURL    https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js
@@ -2333,8 +2333,16 @@
         lineChart(worthPanel, track.N, '#ff3b4e', dayText, 260);
         const pair = make('div', 'pair'), livePanel = panel('Stocks, live'), monthPanel = panel('Stock profit each month');
         const soldPanel = panel('Profit if sold now');
-        lineChart(livePanel, live.filter(p => p[0] >= t - 2 * DAY), '#2dffb0', timeText, 320);
-        lineChart(soldPanel, soldData().filter(p => p[0] >= t - 7 * DAY), '#ff3b4e', timeText, 320);
+        const span = settings().span, spanText = span > 2 ? dayText : timeText;
+        const ranges = make('div', 'ben-filters chart-range');
+        for (const [days, text] of [[2, '48H'], [30, '1M'], [365, '1Y']]) {
+          const button = make('button', 'tab' + (span === days ? ' active' : ''), text);
+          button.type = 'button';
+          button.addEventListener('click', () => { GM_setValue(KEY.settings, { ...settings(), span: days }); drawTracking(); });
+          ranges.append(button);
+        }
+        lineChart(livePanel, live.filter(p => p[0] >= t - span * DAY), '#2dffb0', spanText, 320);
+        lineChart(soldPanel, soldData().filter(p => p[0] >= t - span * DAY), '#ff3b4e', spanText, 320);
         barChart(monthPanel, cached ? cached.months : monthly(track.p), 260,
           cached?.unknown ? cached.unknown + (cached.unknown === 1 ? ' sale' : ' sales') + ' without a buy price not counted' : '');
         pair.append(livePanel, soldPanel);
@@ -2393,7 +2401,7 @@
           holdPanel.append(sold, make('div', 'chart-tip', 'Read ' + new Date(holdings.at * 1000).toLocaleTimeString(undefined,
             { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }) + ' TCT'));
         }
-        overviewBody.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, holdPanel, pair, worthPanel, monthPanel);
+        overviewBody.replaceChildren(...(note ? [make('div', 'track-note', note)] : []), tiles, holdPanel, ranges, pair, worthPanel, monthPanel);
       }
     }
     let playTimer = 0;
@@ -2444,26 +2452,27 @@
       track: s.track !== false,
       every: [60, 120, 300].includes(Number(s.every)) ? Number(s.every) : 60,
       step: [0.25, 0.5, 1, 2, 5].includes(Number(s.step)) ? Number(s.step) : 0,
-      theme: ['terminal', 'aurora', 'gold', 'arctic'].includes(s.theme) ? s.theme : 'terminal'
+      theme: ['terminal', 'aurora', 'gold', 'arctic'].includes(s.theme) ? s.theme : 'terminal',
+      span: [2, 30, 365].includes(Number(s.span)) ? Number(s.span) : 2
     };
   }
   // What a sale pays after Torn's 0.10% sell fee (same sums as the ledger).
   const saleNet = (price, shares) => { const gross = Math.round(price * 100) * shares / 100; return Math.floor(gross - Math.ceil(gross * 0.001)); };
   // Adds a reading when the value changed (or every 10 minutes). Keeps every
-  // reading for a day, then one an hour for 60 days.
+  // reading for a day, then one an hour for 60 days, then one a day for a year.
   function addReading(name, t, value) {
     let list = pairs(GM_getValue(name, []));
     const last = list[list.length - 1];
     if (last && last[1] === value && t - last[0] < 600) return;
     list.push([t, value]);
-    if (list.length > 3000) {
+    if (list.length > 3600) {
       const seen = new Set();
       list = list.filter(([ts]) => {
         if (ts >= t - DAY) return true;
-        if (ts < t - 60 * DAY) return false;
-        const hour = Math.floor(ts / 3600);
-        if (seen.has(hour)) return false;
-        seen.add(hour);
+        if (ts < t - 365 * DAY) return false;
+        const slot = ts < t - 60 * DAY ? 'd' + Math.floor(ts / DAY) : Math.floor(ts / 3600);
+        if (seen.has(slot)) return false;
+        seen.add(slot);
         return true;
       });
     }
