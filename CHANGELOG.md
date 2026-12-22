@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.6.4 — 2026-12-22
+
+### Fixes
+- **Imports are safe alongside tracking.** Pressing Refresh or Full History during a background read could lose trades from that import. Saves now merge, and an import you start takes over from the background read straight away, in any tab.
+- **Trading Fund and ROI for past ranges.** Trading Fund is again the most you had invested at once in the selected range, so stocks you have since sold and Full History show a real ROI. What you hold now is shown underneath as **Held now**.
+- **Benefit blocks no longer change trade profit.** A holding ticked as Block is kept out of the average cost, so selling other shares of that stock shows the true profit. Open positions list block shares separately. A block that was merged with other purchases in Torn cannot be told apart, and stays in the average.
+- Block ticks are no longer cleared when Torn returns an empty holdings reply.
+- Overview profit updates as soon as a manual buy price is changed.
+- New trades appear in the Ledger when another Torn tab is doing the tracking.
+- A key without torn → items is no longer asked for it on every read.
+- All times on the page are in TCT.
+
+### Changed
+- **Test Key** checks everything the script reads and names any access that is missing.
+- The Terms of Service now say which calls can send the key in the address if Torn's older API rejects the header.
+- Charts are not redrawn while you are pointing at them, and have labels for screen readers.
+- Outside the Stocks page the script no longer adds its styles.
+
+### Removed
+- The website version and its files. The userscript is the only version.
+
+### Not changed
+- No change to key access, tracking, or your saved trades and settings.
+
 ## 1.6.3 — 2026-12-15
 
 ### New
@@ -48,7 +72,7 @@
 ### Changed
 - **New interface:** bracketed glass panels, a figure strip and a dark red theme. No web fonts are loaded.
 - **Capital is now Trading Fund:** what you paid for the holdings you have now, leaving out the ones marked as blocks. ROI is profit on that figure. Previously it was the most you had invested at once in the stocks traded in the selected range.
-- The Holdings tab's automatic Block tag is replaced by the Block checkbox.
+- The Holdings tab's built-in Block tag is replaced by the Block checkbox.
 - Backup and Restore include tracking history. Clear Cache also clears it.
 - The script now runs on every Torn page so tracking can continue. Outside the Stocks page it only runs the read timer and changes nothing on screen.
 
@@ -92,7 +116,7 @@
 ## 1.3.0 — 2026-11-02
 
 ### New: Torn Stock Ledger website
-- **Use the ledger in any browser, with no userscript: [https://eaglewing91.github.io/torn-day-trader-logbook/](https://eaglewing91.github.io/torn-day-trader-logbook/)**. It works on phones and PCs without Tampermonkey or TornPDA.
+- **Use the ledger in any browser, with no userscript: since removed**. It works on phones and PCs without Tampermonkey or TornPDA.
 - It's the same ledger, built from this script: the same maths, views, filters, CSV export and ToS button.
 - It runs entirely in your browser. The only network requests go to `api.torn.com`, and your key and trades are kept in that browser's storage. Nothing goes to GitHub or any other server.
 - **Remember key** option: untick it and the key is only kept until you close the page.
@@ -122,12 +146,12 @@
 
 ### Safer API keys
 - **Custom keys supported.** You no longer need a Full Access key. Create a Custom key with only **user → log, profile** and **torn → stocks**. Full Access keys still work.
-- **Key sent in the request header, not the web address.** Calls now use Torn's `Authorization: ApiKey …` header, so the key no longer appears in request URLs. If Torn's older v1 stock-names endpoint rejects the header, that one call falls back to the v1 format automatically.
+- **Key sent in the request header, not the web address.** Calls now use Torn's `Authorization: ApiKey …` header, so the key no longer appears in request URLs. If Torn's older v1 stock-names endpoint rejects the header, that one call falls back to the v1 format.
 - Calls are labelled **"StockLedger"** in your Torn API access log.
 
 ### New
 - **ToS button** next to the key box opens the Terms of Service table (data storage, sharing, purpose, key storage and access level) without cluttering the page.
-- **TornPDA:** your PDA API key is filled in automatically when none is saved. It's only stored once you use it.
+- **TornPDA:** your PDA API key is filled in for you when none is saved. It's only stored once you use it.
 
 ### Changed
 - **Clear Cache** and **Clear Manual** now ask you to click again to confirm, instead of showing a browser pop-up.

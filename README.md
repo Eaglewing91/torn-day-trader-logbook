@@ -1,19 +1,11 @@
 # Torn Stock Ledger
 
 **Stock trade history and profit tracking for Torn**  
-Version **1.6.3** · Created by **Eaglewing [571041]**
+Version **1.6.4** · Created by **Eaglewing [571041]**
 
 Torn Stock Ledger is the newly developed, fully working release of **Torn Day Trader Logbook (Experimental)**. It gives your stock trades a dedicated page within Torn, with a clear view of buying costs, selling fees and profit.
 
-## Use it on the website (no install)
-
-**[Open Torn Stock Ledger](https://eaglewing91.github.io/torn-day-trader-logbook/)** in any browser, on PC or phone. Paste your API key and choose a range.
-
-The website runs entirely in your browser: it only talks to `api.torn.com`, and your key and trades stay in that browser's storage. Tick or untick **Remember key** to choose whether the key is kept for next time.
-
-Already using the userscript? Click **Backup** on the ledger page in Torn, then **Restore** that file on the website to bring your history across without importing it again.
-
-## Or install the userscript
+## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/) in your browser.
 2. **[Install Torn Stock Ledger](https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js)** and confirm the installation in Tampermonkey.
@@ -30,14 +22,15 @@ Already using the userscript? Click **Backup** on the ledger page in Torn, then 
 - Loads the last **7, 14 or 30 days**, a **From / To** date range, or **Full History**.
 - Shows a progress bar while importing full history, starting from your account creation date.
 - Displays buy and sell prices, shares, gross sale, the **0.10% sell fee**, and profit for each trade.
-- Calculates costs using the average cost of shares held; you can enter a buy price for an older sale when its cost is unknown.
+- Calculates costs using the average cost of the shares you trade. Holdings ticked as **Block** are kept out of that average. You can enter a buy price for an older sale when its cost is unknown.
+- **Trading Fund** shows the most you had invested at once in the selected range, and ROI is profit on that figure.
 - Lets you select a stock and filter the visible rows to buys or sells.
 - Summarizes the cost basis, proceeds, fees and profit of sales in the selected dates and stock. The BUY/SELL row filter does not change these totals.
 - Caches imported trades locally so they can be displayed again without a full import.
 
 ## Getting started
 
-1. Enter a Torn API key on the ledger page: a **Custom key** with **user → log, profile, stocks, networth, personalstats** and **torn → stocks, items, pawnshop** (recommended; the Ledger itself only needs **log**, **profile** and **torn → stocks**), or a Full Access key. You can use **Test Key** to check it, and **ToS** to see how the key is used. On TornPDA your key is filled in for you.
+1. Enter a Torn API key on the ledger page: a **Custom key** with **user → log, profile, stocks, networth, personalstats** and **torn → stocks, items, pawnshop** (recommended; the Ledger itself only needs **log**, **profile** and **torn → stocks**), or a Full Access key. You can use **Test Key** to see whether any access is missing, and **ToS** to see how the key is used. On TornPDA your key is filled in for you.
 2. Choose **7D**, **14D**, **30D**, or both **From** and **To** dates. Choose **Full History** to retrieve all available account history with one click.
 3. Select a trade to see its full breakdown. Use **Refresh** to update the selected range.
 
@@ -45,11 +38,7 @@ The first Full History import may take a minute or two. Its progress bar tracks 
 
 ## Data and accuracy
 
-Your API key and trade cache are stored locally in Tampermonkey (or TornPDA). The key is sent only to Torn's API, in the request header, to request your data. If Torn's older v1 stock-names call rejects the header, that one call sends the key in the address instead (still only to api.torn.com). Torn's rounding may cause small differences between displayed calculations and settled amounts. A sale with no known buy cost shows no calculated profit until you enter a manual buy price.
-
-## Website build
-
-The website in `docs/` is generated from the userscript, so both always share the same ledger maths. After changing `torn-day-trader-logbook.user.js`, run `python3 tools/build-site.py` and commit the updated `docs/` files.
+Your API key and trade cache are stored locally in Tampermonkey (or TornPDA). The key is sent only to Torn's API, in the request header, to request your data. If Torn's older v1 API rejects the header, the calls for stock prices, holdings, networth, stock profit and item values send the key in the address instead (still only to api.torn.com). Torn's rounding may cause small differences between displayed calculations and settled amounts. A sale with no known buy cost shows no calculated profit until you enter a manual buy price.
 
 ## Updates
 

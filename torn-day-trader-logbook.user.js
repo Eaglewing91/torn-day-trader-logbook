@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Ledger
 // @namespace    https://github.com/Eaglewing91
-// @version      1.6.3
+// @version      1.6.4
 // @author       Eaglewing [571041]
 // @homepageURL  https://github.com/Eaglewing91/torn-day-trader-logbook
 // @updateURL    https://raw.githubusercontent.com/Eaglewing91/torn-day-trader-logbook/main/torn-day-trader-logbook.user.js
@@ -30,9 +30,10 @@
 // Tracking: while any Torn page is open, one tab reads your stock value from the
 // API about once a minute, along with any new trades, and your networth and stock profit once an hour.
 // Network use: only calls to api.torn.com, with the key sent in the
-// Authorization header. If Torn's older v1 stock-names call rejects the header,
-// that one call sends the key in the address instead (still only to api.torn.com). Nothing is requested from torn.com pages and no data
-// is sent anywhere else.
+// Authorization header. If Torn's older v1 API rejects the header, the v1 calls
+// (stock prices, holdings, networth, stock profit and item values) send the key
+// in the address instead, still only to api.torn.com. Nothing is requested from
+// torn.com pages and no data is sent anywhere else.
 (function () {
   'use strict';
 
@@ -76,6 +77,7 @@
     trackState: 'torn_stock_ledger_track_state_v1',
     payoutValues: 'torn_stock_ledger_payout_values_v1',
     sold: 'torn_stock_ledger_sold_now_v1',
+    tradesAt: 'torn_stock_ledger_trades_changed_v1',
     marks: 'torn_stock_ledger_sale_marks_v1',
     settings: 'torn_stock_ledger_settings_v1',
     track: 'torn_stock_ledger_track_v1',
@@ -119,11 +121,12 @@
   // All dates and times use Torn City Time (UTC).
   const when = (timestamp) =>
     new Date(timestamp * 1000).toLocaleString(undefined, { timeZone: 'UTC' }) + ' TCT';
+  const clock = (timestamp) => new Date(timestamp * 1000).toLocaleTimeString(undefined,
+    { timeZone: 'UTC', hour: '2-digit', minute: '2-digit', hour12: false }) + ' TCT';
   const stamp = (timestamp) => new Date(timestamp * 1000).toISOString().slice(0, 19).replace('T', ' ');
 
   // Cancellable delay: rejects with Cancelled if the user presses Cancel.
-  const wait = (ms) => new Promise((resolve, reject) => {
-    const signal = activeAbort?.signal;
+  const wait = (ms, signal) => new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Cancelled());
     const onAbort = () => { clearTimeout(timer); reject(new Cancelled()); };
     const timer = setTimeout(() => {
@@ -143,20 +146,33 @@
   }
 
   // ---------- Import lock (stops two tabs overwriting each other's cache) ----------
-  function acquireLock() {
+  // The background read marks its lock, so an import you start takes over from it
+  // straight away instead of waiting. Saves merge, so neither can undo the other.
+  function acquireLock(background = false) {
+    if (lockHeld) return false;
     const lock = GM_getValue(KEY.lock, null);
-    if (lock && lock.owner !== TAB_ID && Date.now() - Number(lock.ts) < LOCK_STALE) return false;
-    GM_setValue(KEY.lock, { owner: TAB_ID, ts: Date.now() });
-    lockHeld = true;
+    if (lock && lock.owner !== TAB_ID && Date.now() - Number(lock.ts) < LOCK_STALE &&
+        (background || !lock.background)) return false;
+    lockHeld = background ? 'background' : 'import';
+    GM_setValue(KEY.lock, { owner: TAB_ID, ts: Date.now(), background });
     return true;
   }
   function heartbeat() {
-    if (lockHeld) GM_setValue(KEY.lock, { owner: TAB_ID, ts: Date.now() });
+    if (lockHeld && GM_getValue(KEY.lock, null)?.owner === TAB_ID) {
+      GM_setValue(KEY.lock, { owner: TAB_ID, ts: Date.now(), background: lockHeld === 'background' });
+    }
   }
   function releaseLock() {
     if (!lockHeld) return;
     if (GM_getValue(KEY.lock, null)?.owner === TAB_ID) GM_setValue(KEY.lock, null);
     lockHeld = false;
+  }
+  // Stops this tab's background trade read and waits for it to finish.
+  let backgroundRead = null;
+  async function stopBackgroundRead() {
+    if (!backgroundRead) return;
+    backgroundRead.abort.abort();
+    await backgroundRead.done;
   }
   window.addEventListener('pagehide', releaseLock);
 
@@ -209,7 +225,7 @@
   }
 
   // ---------- API ----------
-  const KEY_HELP = 'Use a Custom key with user → log, profile, stocks, networth and personalstats and torn → stocks, or a Full Access key.';
+  const KEY_HELP = 'Use a Custom key with user → log, profile, stocks, networth and personalstats and torn → stocks, items and pawnshop, or a Full Access key.';
   const API_ERRORS = {
     1: 'No API key reached Torn. Enter your key and try again.',
     2: 'Incorrect API key. Check the key and try again.',
@@ -218,7 +234,7 @@
     10: 'This key\'s owner is in federal jail, so the key cannot be used.',
     13: 'This key is disabled because its owner has been inactive.',
     14: 'This key has reached its daily read limit.',
-    16: 'This key\'s access level is too low to read your stock log. ' + KEY_HELP,
+    16: 'This key\'s access level is too low. ' + KEY_HELP,
     18: 'This key is paused. Unpause it in your Torn API settings.',
     24: 'Torn\'s API is temporarily closed.'
   };
@@ -249,8 +265,7 @@
 
   // One GET request. Tampermonkey's GM_xmlhttpRequest first (no CORS limits
   // on the Authorization header), then TornPDA's handler, then fetch.
-  function httpGet(url, headers) {
-    const signal = activeAbort?.signal;
+  function httpGet(url, headers, signal) {
     if (signal?.aborted) return Promise.reject(new Cancelled());
     const headerOf = (raw) => (name) => {
       const match = String(raw || '').match(new RegExp('^' + name + ':\\s*(.*)$', 'im'));
@@ -283,15 +298,15 @@
 
   const attempts = [];
   // The key travels in the Authorization header. keyInQuery is only used if
-  // Torn's v1 endpoint rejects the header (see stockMapFor).
-  async function apiJSON(path, params, report = () => {}, { key, keyInQuery = false } = {}) {
+  // Torn's v1 API rejects the header (see v1).
+  async function apiJSON(path, params, report = () => {}, { key, keyInQuery = false, signal = activeAbort?.signal } = {}) {
     const url = new URL(path, API);
     const query = new URLSearchParams({ ...params, comment: API_COMMENT });
     if (keyInQuery) query.set('key', key);
     url.search = query.toString();
     const headers = keyInQuery ? {} : { Authorization: 'ApiKey ' + key };
     for (let retry = 0; retry < 4; retry++) {
-      if (activeAbort?.signal.aborted) throw new Cancelled();
+      if (signal?.aborted) throw new Cancelled();
       const paused = pauseMessage();
       if (paused) throw new Error(paused);
       const current = Date.now();
@@ -299,7 +314,7 @@
       if (attempts.length >= 45) {
         const delay = 61000 - (current - attempts[0]);
         report('Waiting ' + Math.ceil(delay / 1000) + 's for the API request limit…');
-        await wait(delay);
+        await wait(delay, signal);
         while (attempts.length && Date.now() - attempts[0] >= 60000) attempts.shift();
       }
       attempts.push(Date.now());
@@ -307,13 +322,13 @@
       let response;
       let data;
       try {
-        response = await httpGet(url.href, headers);
+        response = await httpGet(url.href, headers, signal);
         data = JSON.parse(response.text);
       } catch (error) {
-        if (error instanceof Cancelled || activeAbort?.signal.aborted) throw new Cancelled();
+        if (error instanceof Cancelled || signal?.aborted) throw new Cancelled();
         if (retry === 3) throw new Error('Could not reach the Torn API (' + (error.message || error) + ').');
         report('Connection interrupted; retrying…');
-        await wait(2000 * (retry + 1));
+        await wait(2000 * (retry + 1), signal);
         continue;
       }
       const code = data?.error ? Number(data.error.code) : null;
@@ -322,12 +337,12 @@
         const after = Number(response.header('Retry-After'));
         const delay = Number.isFinite(after) && after > 0 ? Math.min(after, 300) * 1000 + 1000 : 65000;
         report('Torn is rate limiting requests; waiting ' + Math.round(delay / 1000) + 's…');
-        await wait(delay);
+        await wait(delay, signal);
         continue;
       }
       if (code != null && TEMPORARY.has(code) && retry < 3) {
         report('Torn API error ' + code + '; retrying…');
-        await wait(5000 * (retry + 1));
+        await wait(5000 * (retry + 1), signal);
         continue;
       }
       if (code != null) {
@@ -346,19 +361,45 @@
     throw new Error('Could not reach the Torn API.');
   }
 
-  // Your current holdings as Torn lists them: one entry per purchase, with its
-  // own buy price and date. Saved so the Holdings tab shows without a call.
-  async function holdingsFor(key, report) {
+  // Torn's older v1 API. The key goes in the header; if v1 rejects that (error 1
+  // or 2), it is sent in the address instead and that choice is remembered.
+  async function v1(key, path, params, report, signal) {
     const keyInQuery = Boolean(GM_getValue(KEY.v1Query, false));
+    try {
+      return await apiJSON(path, params, report, { key, keyInQuery, signal });
+    } catch (error) {
+      if (keyInQuery || !(error instanceof ApiError) || (error.code !== 1 && error.code !== 2)) throw error;
+      const data = await apiJSON(path, params, report, { key, keyInQuery: true, signal });
+      GM_setValue(KEY.v1Query, true);
+      return data;
+    }
+  }
+  const objectOf = (value) => value && typeof value === 'object' ? value : {};
+
+  // One stock's purchases as Torn records them, each with its own shares, buy
+  // price and date. Shares Torn lists without a purchase become one ':rest' entry.
+  function purchasesOf(id, stock) {
+    const list = [];
+    let listed = 0;
+    for (const [txid, purchase] of Object.entries(objectOf(stock?.transactions))) {
+      const shares = Number(purchase?.shares);
+      const price = Number(purchase?.bought_price);
+      const time = Number(purchase?.time_bought);
+      if (!(shares > 0) || !/^[A-Za-z0-9_-]{1,40}$/.test(String(txid))) continue;
+      listed += shares;
+      list.push({ id: id + ':' + txid, stock: id, shares,
+        price: price > 0 ? price : null, time: Number.isSafeInteger(time) && time > 0 ? time : 0 });
+    }
+    const rest = Number(stock?.total_shares) - listed;
+    if (rest > 0) list.push({ id: id + ':rest', stock: id, shares: rest, price: null, time: 0 });
+    return list;
+  }
+
+  // Your current holdings, saved so the Holdings tab shows without a call.
+  async function holdingsFor(key, report) {
     let data;
     try {
-      try {
-        data = await apiJSON('/user/', { selections: 'stocks' }, report, { key, keyInQuery });
-      } catch (error) {
-        if (keyInQuery || !(error instanceof ApiError) || (error.code !== 1 && error.code !== 2)) throw error;
-        data = await apiJSON('/user/', { selections: 'stocks' }, report, { key, keyInQuery: true });
-        GM_setValue(KEY.v1Query, true);
-      }
+      data = await v1(key, '/user/', { selections: 'stocks' }, report);
     } catch (error) {
       if (error instanceof ApiError && error.code === 16) {
         const saved = { at: now(), list: [], error: 'access' };
@@ -368,32 +409,37 @@
       throw error;
     }
     const list = [];
-    for (const [id, stock] of Object.entries(data?.stocks && typeof data.stocks === 'object' ? data.stocks : {})) {
-      const stockId = String(stock?.stock_id ?? id);
-      if (!/^\d{1,6}$/.test(stockId)) continue;
-      const purchases = stock?.transactions && typeof stock.transactions === 'object' ?
-        Object.entries(stock.transactions) : [];
-      for (const [txid, purchase] of purchases) {
-        const shares = Number(purchase?.shares);
-        const price = Number(purchase?.bought_price);
-        const time = Number(purchase?.time_bought);
-        if (!(shares > 0) || !/^[A-Za-z0-9_-]{1,40}$/.test(String(txid))) continue;
-        list.push({ id: stockId + ':' + txid, stock: stockId, shares,
-          price: price > 0 ? price : null, time: Number.isSafeInteger(time) && time > 0 ? time : 0 });
-      }
-      if (!purchases.length && Number(stock?.total_shares) > 0) {
-        list.push({ id: stockId + ':all', stock: stockId, shares: Number(stock.total_shares), price: null, time: 0 });
-      }
+    for (const [key, stock] of Object.entries(objectOf(data?.stocks))) {
+      const id = String(stock?.stock_id ?? key);
+      if (/^\d{1,6}$/.test(id)) list.push(...purchasesOf(id, stock));
     }
     const saved = { at: now(), list };
     GM_setValue(KEY.holdings, saved);
-    // Forget exclusions for holdings that have since been sold.
-    const excluded = readObject(KEY.excluded);
-    const current = new Set(list.map(item => item.id));
-    let changed = false;
-    for (const id of Object.keys(excluded)) if (!current.has(id)) { delete excluded[id]; changed = true; }
-    if (changed) GM_setValue(KEY.excluded, excluded);
+    // Forget block ticks for holdings that have since been sold. An empty reply
+    // never clears them, in case Torn simply left the holdings out.
+    if (list.length) {
+      const excluded = readObject(KEY.excluded);
+      const kept = {};
+      for (const item of list) if (excluded[item.id] || excluded[item.stock + ':all']) kept[item.id] = true;
+      if (Object.keys(kept).sort().join() !== Object.keys(excluded).sort().join()) GM_setValue(KEY.excluded, kept);
+    }
     return saved;
+  }
+
+  // The newest holdings on record, from the minute reads or the Holdings tab.
+  // Null when none have been read yet.
+  function newestHoldings() {
+    const live = readObject(KEY.liveHold), saved = readObject(KEY.holdings);
+    const liveAt = Array.isArray(live.list) ? Number(live.at) || 0 : 0;
+    const savedAt = Array.isArray(saved.list) && !saved.error ? Number(saved.at) || 0 : 0;
+    if (!liveAt && !savedAt) return null;
+    return liveAt >= savedAt ? live.list.map(h => ({ id: String(h?.id || ''), stock: String(h?.id || '').split(':')[0],
+      shares: Number(h?.n), price: Number.isFinite(h?.c) ? h.c / h.n : null, time: Number(h?.t) || 0 })) : saved.list;
+  }
+  // Holdings ticked as benefit blocks.
+  function tickedBlocks() {
+    const excluded = readObject(KEY.excluded);
+    return (newestHoldings() || []).filter(item => excluded[item.id] && item.shares > 0);
   }
 
   // Stock names are cached, but refreshed (at most hourly) when a trade
@@ -408,18 +454,7 @@
     const fresh = Date.now() - Number(GM_getValue(KEY.stockMapTs, 0)) < STOCK_MAP_TTL;
     if (Object.keys(saved).length && !needBlocks && (!unknown || fresh)) return saved;
     try {
-      // /torn/?selections=stocks is a v1 endpoint. The key goes in the header;
-      // if Torn's v1 rejects that (error 1/2 after the log calls succeeded with
-      // the same key), fall back to the v1 query-string form and remember it.
-      const keyInQuery = Boolean(GM_getValue(KEY.v1Query, false));
-      let data;
-      try {
-        data = await apiJSON('/torn/', { selections: 'stocks' }, report, { key, keyInQuery });
-      } catch (error) {
-        if (keyInQuery || !(error instanceof ApiError) || (error.code !== 1 && error.code !== 2)) throw error;
-        data = await apiJSON('/torn/', { selections: 'stocks' }, report, { key, keyInQuery: true });
-        GM_setValue(KEY.v1Query, true);
-      }
+      const data = await v1(key, '/torn/', { selections: 'stocks' }, report);
       const map = { ...saved };
       for (const [id, stock] of Object.entries(data.stocks || {})) {
         map[id] = { acronym: stock.acronym || stock.name || id, name: stock.name || id,
@@ -481,12 +516,14 @@
   // coverage are written together in batches, so an interrupted import never
   // marks dates as checked without their trades being saved. The final minute
   // is never marked covered, so trades still being logged are picked up later.
-  async function importRange(key, start, end, report) {
+  // Each save merges into what is stored at that moment.
+  async function importRange(key, start, end, report, signal) {
     const cap = Math.min(end, now() - RECENT_GAP);
     const queue = windowsFor(missingIntervals(start, end));
     const total = queue.reduce((sum, [a, b]) => sum + (b - a + 1), 0);
     const cache = readObject(KEY.logs);
     let covered = [];
+    let pending = {};
     let dirty = 0;
     let done = 0;
     let requests = 0;
@@ -494,19 +531,23 @@
     const percent = () => total ? Math.min(100, Math.floor(done * 100 / total)) : 100;
     const flush = () => {
       if (!dirty && !covered.length) return;
-      if (dirty) GM_setValue(KEY.logs, cache);
+      if (dirty) {
+        GM_setValue(KEY.logs, { ...readObject(KEY.logs), ...pending });
+        GM_setValue(KEY.tradesAt, Date.now());
+      }
       if (covered.length) GM_setValue(KEY.coverage, normalizeCoverage([...coverage(), ...covered]));
       covered = [];
+      pending = {};
       dirty = 0;
     };
     try {
       while (queue.length) {
         const [first, last] = queue[0];
-        report({ percent: percent(), message: 'Checking ' + new Date(first * 1000).toLocaleDateString() +
-          ' – ' + new Date(last * 1000).toLocaleDateString() + '…' });
+        report({ percent: percent(), message: 'Checking ' + new Date(first * 1000).toLocaleDateString(undefined, { timeZone: 'UTC' }) +
+          ' – ' + new Date(last * 1000).toLocaleDateString(undefined, { timeZone: 'UTC' }) + '…' });
         const data = await apiJSON('/v2/user/log', {
           log: STOCK_BUY + ',' + STOCK_SELL, limit: PAGE_LIMIT, from: first, to: last
-        }, message => report({ percent: percent(), message }), { key });
+        }, message => report({ percent: percent(), message }), { key, ...(signal ? { signal } : {}) });
         if (!Array.isArray(data.log) || !data._metadata?.links || !('next' in data._metadata.links)) {
           throw new Error('The stock log API response was incomplete. Progress was saved.');
         }
@@ -519,6 +560,7 @@
         for (const entry of entries) {
           if (!cache[entry.id]) { added++; fresh++; }
           cache[entry.id] = entry;
+          pending[entry.id] = entry;
         }
         // Only rewrite the (possibly large) trade cache when something new arrived; date coverage is saved either way.
         if (fresh) dirty++;
@@ -543,7 +585,11 @@
   }
 
   // ---------- Ledger maths (average cost per stock) ----------
-  function ledgerRows(logs, stockMap, manual) {
+  // A purchase ticked as a benefit block is still held, so its shares were never
+  // part of a sale. They are kept apart from the trading average, matched to the
+  // buy they came from (same stock and time). A block Torn has merged with other
+  // purchases has no single buy to match and stays in the average.
+  function ledgerRows(logs, stockMap, manual, blocks = []) {
     const events = logs
       .filter(log => Number(log?.log) === STOCK_BUY || Number(log?.log) === STOCK_SELL)
       .map(log => {
@@ -557,7 +603,7 @@
         const stock = stockMap[stockId];
         const ticker = typeof stock === 'string' ? stock : stock?.acronym || stockId || '—';
         return {
-          id: String(log.id), ts: Number(log.timestamp), ticker,
+          id: String(log.id), ts: Number(log.timestamp), ticker, stockId,
           action: Number(log.log) === STOCK_BUY ? 'BUY' : 'SELL',
           shares, price, spent
         };
@@ -565,17 +611,31 @@
       .filter(Boolean)
       .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id, undefined, { numeric: true }));
 
+    const aside = new Map();
+    const unmatched = [];
+    for (const block of blocks) {
+      const buy = block.time > 0 ? events.filter(event => event.action === 'BUY' && event.stockId === block.stock &&
+        Math.abs(event.ts - block.time) <= 60 && event.shares - (aside.get(event.id) || 0) >= block.shares)
+        .sort((a, b) => Math.abs(a.ts - block.time) - Math.abs(b.ts - block.time))[0] : null;
+      if (buy) aside.set(buy.id, (aside.get(buy.id) || 0) + block.shares);
+      else unmatched.push(block);
+    }
+
     const holdings = new Map();
     const rows = [];
     for (const event of events) {
-      const lot = holdings.get(event.ticker) || { shares: 0, cost: 0 };
+      const lot = holdings.get(event.ticker) || { shares: 0, cost: 0, blockShares: 0, blockCost: 0 };
       holdings.set(event.ticker, lot);
       // Money held in this stock (at cost) before and after the trade, used for return on capital.
       const heldBefore = lot.cost;
       const sharesBefore = lot.shares;
       if (event.action === 'BUY') {
-        lot.shares += event.shares;
-        lot.cost += event.spent;
+        const kept = aside.get(event.id) || 0;
+        const keptCost = event.spent * kept / event.shares;
+        lot.shares += event.shares - kept;
+        lot.cost += event.spent - keptCost;
+        lot.blockShares += kept;
+        lot.blockCost += keptCost;
         rows.push({
           ...event, buyPrice: event.price, sellPrice: null, gross: null, fee: 0,
           cost: event.spent, net: null, profit: null, manual: false, editable: false,
@@ -617,9 +677,10 @@
         sharesBefore, sharesAfter: lot.shares
       });
     }
-    return { rows: rows.reverse(), holdings };
+    return { rows: rows.reverse(), holdings, unmatched };
   }
 
+  function addStyles() {
   GM_addStyle(`
     #tsl-link{display:inline-block;margin-left:12px;padding-left:12px;border-left:1px solid #77343c;
       color:#ed5863!important;font-size:12px;font-weight:700;text-decoration:none;white-space:nowrap}
@@ -700,11 +761,6 @@
     #tsl-page .position b{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:13px;margin-bottom:3px}
     #tsl-page .holding-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:8px}
     #tsl-page .holding.excluded{opacity:.6}
-    #tsl-page .holding b i{margin-right:auto;margin-left:6px;padding:1px 5px;border-radius:4px;background:#2b1d20;
-      color:var(--muted);font:700 9px/1.4 inherit;font-style:normal}
-    #tsl-page .exclude-toggle{height:22px;padding:0 8px;border:1px solid var(--line)!important;border-radius:5px;
-      background:transparent!important;color:var(--text)!important;font:700 10px/1 inherit;cursor:pointer}
-    #tsl-page .exclude-toggle.on{border-color:var(--red)!important;background:var(--red)!important;color:#fff!important}
     #tsl-page .tab.holdings-tab{margin-left:auto}
     #tsl-page.holdings-view #tsl-action,#tsl-page.holdings-view label[for="tsl-action"],
     #tsl-page.holdings-view #tsl-clear-filters,#tsl-page.holdings-view #tsl-export{display:none}
@@ -965,6 +1021,8 @@
     }
   `);
 
+  }
+
   function makePage() {
     const page = document.createElement('section');
     page.id = 'tsl-page';
@@ -1018,7 +1076,7 @@
           <button id="tsl-backup" class="button" type="button"
             data-tip="Download your imported trades as a file (never includes your API key)">Backup</button>
           <button id="tsl-restore" class="button" type="button"
-            data-tip="Load a backup file from the script or the website; trades are merged with what is here">Restore</button>
+            data-tip="Load a backup file; trades are merged with what is here">Restore</button>
           <input id="tsl-restore-file" type="file" accept=".json,application/json" hidden>
           <button id="tsl-clear-manual" class="button" type="button">Clear Manual</button>
           <button id="tsl-clear-cache" class="button" type="button">Clear Cache</button>
@@ -1031,12 +1089,12 @@
           <div role="row"><b role="rowheader">Data Storage</b><span role="cell">Only locally (Tampermonkey / TornPDA storage on your device)</span></div>
           <div role="row"><b role="rowheader">Data Sharing</b><span role="cell">Nobody</span></div>
           <div role="row"><b role="rowheader">Purpose of Use</b><span role="cell">Non malicious statistical analysis of your own stock trades, stock value, stock profit and networth</span></div>
-          <div role="row"><b role="rowheader">Key Storage &amp; Sharing</b><span role="cell">Stored locally / Not shared. Used only for calls to api.torn.com, sent in the Authorization header (if Torn's older stock-names call rejects the header, that one call sends it in the address instead)</span></div>
+          <div role="row"><b role="rowheader">Key Storage &amp; Sharing</b><span role="cell">Stored locally / Not shared. Used only for calls to api.torn.com, sent in the Authorization header (if Torn's older v1 API rejects the header, the calls for stock prices, holdings, networth, stock profit and item values send it in the address instead)</span></div>
           <div role="row"><b role="rowheader">Key Access Level</b><span role="cell">Custom: user → log, profile, stocks, networth, personalstats; torn → stocks, items, pawnshop. A Full Access key also works</span></div>
         </div>
         <p class="tos-note">The key and your trade cache never leave your device except in requests to Torn's own API.
           Calls are labelled "StockLedger" in your Torn API access log.
-          While a Torn page is open, your stock value and any new trades are read about once a minute, and your networth and stock profit once an hour. Clear the key field to delete the stored key.
+          While a Torn page is open, your stock value, holdings and any new trades are read about once a minute, and your networth, stock profit and item values once an hour. Clear the key field to delete the stored key.
           Backup saves a file to your device only, and never includes your key.
           <a href="https://www.torn.com/api.html" target="_blank" rel="noopener">Torn API</a></p>
       </div>
@@ -1075,6 +1133,7 @@
     tip.hidden = true;
     tip.setAttribute('role', 'tooltip');
     let tipTarget = null;
+    let seenTradesAt = 0;
     function hideTip() { tip.hidden = true; tipTarget = null; }
     function showTip(target) {
       tipTarget = target;
@@ -1320,16 +1379,6 @@
       const stock = state.stockMap?.[stockId];
       return typeof stock === 'string' ? stock : stock?.acronym || stockId;
     };
-    function exclusionsByTicker() {
-      const excluded = readObject(KEY.excluded);
-      const out = {};
-      for (const item of readObject(KEY.holdings).list || []) {
-        if (!excluded[item.id]) continue;
-        (out[tickerOf(item.stock)] ||= []).push(item);
-      }
-      return out;
-    }
-
     // Loads holdings once when the Holdings tab is opened and none are saved
     // (or they are over 5 minutes old). One API call, only on that click.
     async function openHoldings() {
@@ -1365,7 +1414,7 @@
       const list = [...(saved.list || [])].sort((a, b) =>
         tickerOf(a.stock).localeCompare(tickerOf(b.stock)) || a.time - b.time);
       find('#tsl-count').textContent = quantity(list.length) + (list.length === 1 ? ' holding' : ' holdings') +
-        ' · updated ' + new Date(saved.at * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+        ' · updated ' + clock(saved.at);
       if (!list.length) return note('You have no stock holdings.');
       const grid = document.createElement('div');
       grid.className = 'holding-grid';
@@ -1400,39 +1449,26 @@
       results.appendChild(grid);
     }
 
-    // The most money that was invested at once (at cost) in the stocks traded in
-    // this range: what they already held when the range started, then after
-    // each second with trades. Selling and rebuying the same money therefore
-    // counts once, unlike Buy Cost, which adds up every trade. Holdings you
-    // exclude (Holdings tab) are left out from the time they were bought.
-    // Capital: what you paid for the purchases you hold now, leaving out the ones
-    // you exclude. Uses the newest holdings on record (the minute reads or the
-    // Holdings tab). Returns null when no holdings have been read yet.
-    function currentCapital(ticker) {
+    // What you paid for the holdings you have now, leaving out ticked blocks.
+    // Null when no holdings have been read yet.
+    function heldNow(ticker) {
+      const list = newestHoldings();
+      if (!list) return null;
       const excluded = readObject(KEY.excluded);
-      const live = readObject(KEY.liveHold), saved = readObject(KEY.holdings);
-      const liveAt = Array.isArray(live.list) ? Number(live.at) || 0 : 0;
-      const savedAt = Array.isArray(saved.list) && !saved.error ? Number(saved.at) || 0 : 0;
-      if (!liveAt && !savedAt) return null;
-      const items = liveAt >= savedAt ?
-        live.list.map(h => ({ id: String(h?.id || ''), ticker: String(h?.a || ''), cost: h?.c })) :
-        saved.list.map(item => ({ id: item.id, ticker: tickerOf(item.stock),
-          cost: item.price != null ? item.shares * item.price : null }));
-      let total = 0;
-      for (const item of items) {
-        if (excluded[item.id] || !Number.isFinite(item.cost)) continue;
-        if (ticker !== 'ALL' && item.ticker !== ticker) continue;
-        total += item.cost;
-      }
-      return total;
+      return list.reduce((sum, item) => excluded[item.id] || item.price == null ||
+        (ticker !== 'ALL' && tickerOf(item.stock) !== ticker) ? sum : sum + item.price * item.shares, 0);
     }
 
-    function peakCapital(rows, from, exclusions = {}) {
-      const ordered = [...rows].sort((a, b) => a.ts - b.ts);
+    // Trading Fund: the most money invested at once (at cost) in the stocks traded
+    // in this range, from what they held at the start and after each second with
+    // trades. Selling and rebuying with the same money counts once. Blocks are
+    // left out; those with no matching buy are taken off from their purchase date.
+    function tradingFund(rows, from, unmatched) {
+      const ordered = [...rows].reverse(); // rows arrive newest first
       const trading = (ticker, cost, shares, ts) => {
         let out = 0;
-        for (const item of exclusions[ticker] || []) {
-          if (item.time > ts) continue;
+        for (const item of unmatched) {
+          if (tickerOf(item.stock) !== ticker || item.time > ts) continue;
           out += item.price != null ? item.shares * item.price : (shares > 0 ? cost / shares * item.shares : 0);
         }
         return Math.max(0, cost - out);
@@ -1453,10 +1489,11 @@
 
     function render() {
       hideTip();
+      seenTradesAt = Number(GM_getValue(KEY.tradesAt, 0));
       const view = state.view;
       if (!view) return;
       const logs = Object.values(readObject(KEY.logs)).filter(log => Number(log?.timestamp) <= view.to);
-      const ledger = ledgerRows(logs, state.stockMap, readObject(KEY.manual));
+      const ledger = ledgerRows(logs, state.stockMap, readObject(KEY.manual), tickedBlocks());
       const all = ledger.rows.filter(row => row.ts >= view.from && row.ts <= view.to);
       const tickers = [...new Set(all.map(row => row.ticker))].sort();
       if (state.ticker !== 'ALL' && !tickers.includes(state.ticker)) state.ticker = 'ALL';
@@ -1501,14 +1538,14 @@
         profit: complete.reduce((sum, row) => sum + row.profit, 0),
         fee: sells.reduce((sum, row) => sum + row.fee, 0),
         bought: stockRows.filter(row => row.action === 'BUY').reduce((sum, row) => sum + row.spent, 0),
-        capital: currentCapital(activeTicker) ?? peakCapital(stockRows, view.from, exclusionsByTicker())
+        capital: tradingFund(stockRows, view.from, ledger.unmatched)
       };
       const percent = (value) => value == null ? '—' : (value > 0 ? '+' : '') +
         value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '%';
       const summary = find('#tsl-summary');
       summary.replaceChildren();
       for (const [label, value, title, special] of [
-        ['Trading Fund', totals.capital, 'What you paid for the holdings you have now, not counting the ones you exclude'],
+        ['Trading Fund', totals.capital, 'The most you had invested at once in the stocks traded in this range, not counting blocks'],
         ['Profit', totals.profit, 'Sell proceeds after fees minus buy cost. ROI is profit on your trading fund; per trade is profit on buy cost', true],
         ['Fees Paid', totals.fee, 'Sale fees on every sell in this range']
       ]) {
@@ -1521,6 +1558,13 @@
         amount.textContent = currency(value);
         if (special) amount.className = value >= 0 ? 'positive' : 'negative';
         card.append(caption, amount);
+        const current = label === 'Trading Fund' ? heldNow(activeTicker) : null;
+        if (current != null) {
+          const line = document.createElement('span');
+          line.className = 'roi muted';
+          line.textContent = 'Held now: ' + currency(current);
+          card.appendChild(line);
+        }
         if (special) {
           const roi = totals.capital > 0 && complete.length ? totals.profit / totals.capital * 100 : null;
           const perTrade = totals.cost > 0 ? totals.profit / totals.cost * 100 : null;
@@ -1549,7 +1593,7 @@
       }
 
       const positions = [...ledger.holdings.entries()]
-        .filter(([ticker, lot]) => lot.shares > 0 && state.panel === 'trades' && (state.ticker === 'ALL' || ticker === state.ticker))
+        .filter(([ticker, lot]) => lot.shares + lot.blockShares > 0 && state.panel === 'trades' && (state.ticker === 'ALL' || ticker === state.ticker))
         .sort((a, b) => a[0].localeCompare(b[0]));
       const positionBox = find('#tsl-positions');
       positionBox.replaceChildren();
@@ -1564,11 +1608,15 @@
           card.className = 'position';
           const name = document.createElement('b');
           name.textContent = ticker;
-          const shares = document.createElement('span');
-          shares.textContent = quantity(lot.shares) + ' shares';
-          const avg = document.createElement('span');
-          avg.textContent = 'Avg ' + currency(lot.cost / lot.shares, 2) + ' · ' + currency(lot.cost);
-          card.append(name, shares, avg);
+          card.append(name);
+          for (const [label, shares, cost] of [['', lot.shares, lot.cost], ['Block: ', lot.blockShares, lot.blockCost]]) {
+            if (!(shares > 0)) continue;
+            const count = document.createElement('span');
+            count.textContent = label + quantity(shares) + ' shares';
+            const avg = document.createElement('span');
+            avg.textContent = 'Avg ' + currency(cost / shares, 2) + ' · ' + currency(cost);
+            card.append(count, avg);
+          }
           grid.appendChild(card);
         }
         positionBox.append(heading, grid);
@@ -1673,13 +1721,15 @@
         setStatus(error.message);
         return;
       }
+      setBusy(true);
+      await stopBackgroundRead();
       if (!acquireLock()) {
+        setBusy(false);
         setStatus('An import is already running in another Torn tab. Let it finish, then try again here.');
         return;
       }
       activeAbort = new AbortController();
       try {
-        setBusy(true);
         setProgress(null, 'Reading your account creation date…');
         const signup = await accountSignup(key, setStatus);
         const view = mode === 'full' ?
@@ -1696,7 +1746,7 @@
           const lastChecked = Math.min(now(), (coverage().slice(-1)[0] || [0, 0])[1]);
           if (preferCache && gaps.every(([a]) => a >= now() - 600)) {
             setStatus(view.label + ': showing your cached trades, checked up to ' +
-              new Date(lastChecked * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) +
+              clock(lastChecked) +
               '. Press Refresh to check for newer trades.');
             return;
           }
@@ -1794,15 +1844,39 @@
       GM_setValue(KEY.ticker, 'ALL');
       render();
     });
-    // Tests the access the ledger actually needs: reading the stock log.
+    // Checks everything the script reads, one small call each, and names what is missing.
     find('#tsl-test').addEventListener('click', async () => {
       if (state.busy) return;
       try {
         const key = currentKey();
         setBusy(true);
         setStatus('Checking your API key…');
-        await apiJSON('/v2/user/log', { log: STOCK_BUY + ',' + STOCK_SELL, limit: 1 }, setStatus, { key });
-        setStatus('API key works and can read your stock logs.');
+        const missing = [];
+        for (const [name, read] of [
+          ['user → log', () => apiJSON('/v2/user/log', { log: STOCK_BUY + ',' + STOCK_SELL, limit: 1 }, setStatus, { key })],
+          ['user → profile', () => apiJSON('/v2/user/profile', {}, setStatus, { key })],
+          ['user → stocks', () => v1(key, '/user/', { selections: 'stocks' }, setStatus)],
+          ['user → networth', () => v1(key, '/user/', { selections: 'networth' }, setStatus)],
+          ['user → personalstats', () => v1(key, '/user/', { selections: 'personalstats', stat: 'stockprofits' }, setStatus)],
+          ['torn → stocks', () => v1(key, '/torn/', { selections: 'stocks' }, setStatus)],
+          ['torn → items', () => v1(key, '/torn/', { selections: 'items' }, setStatus)],
+          ['torn → pawnshop', () => v1(key, '/torn/', { selections: 'pawnshop' }, setStatus)]
+        ]) {
+          try {
+            await read();
+          } catch (error) {
+            if (!(error instanceof ApiError) || error.code !== 16) throw error;
+            missing.push(name);
+          }
+        }
+        // Access may have been added to the same key, so earlier refusals are forgotten.
+        logDeniedUntil = 0;
+        GM_setValue(KEY.pollLock, {});
+        GM_setValue(KEY.track, { ...trackData(), noAccess: 0 });
+        GM_setValue(KEY.payoutValues, { ...readObject(KEY.payoutValues), denied: null });
+        setStatus(missing.length ? 'API key works, but it is missing: ' + missing.join(', ') + '.' :
+          'API key works and can read everything the ledger uses.');
+        drawTracking();
       } catch (error) {
         setStatus('API key test: ' + (error.message || String(error)));
       } finally {
@@ -1815,7 +1889,8 @@
       setStatus('Manual buy prices cleared.');
     });
     find('#tsl-clear-manual').dataset.tip = 'Delete every manually entered buy price';
-    confirmClick(find('#tsl-clear-cache'), 'Click again to clear', () => {
+    confirmClick(find('#tsl-clear-cache'), 'Click again to clear', async () => {
+      await stopBackgroundRead();
       GM_setValue(KEY.logs, {});
       GM_setValue(KEY.coverage, []);
       for (const name of [KEY.live, KEY.sold]) GM_setValue(name, []);
@@ -1827,9 +1902,9 @@
     find('#tsl-clear-cache').dataset.tip = 'Delete all cached trades and tracking history; trades will need importing again';
 
     // ---------- Backup / restore ----------
-    // Moves imported history between the userscript and the website (or another
-    // device). The file holds trades, checked dates, manual buy prices and stock
-    // names. It never contains the API key, and nothing is uploaded anywhere.
+    // Moves imported history to another device or browser. The file holds trades,
+    // checked dates, manual buy prices, stock names, ticked blocks and tracking
+    // history. It never contains the API key, and nothing is uploaded anywhere.
     const BACKUP_APP = 'torn-stock-ledger';
     const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
     const plain = (value) => typeof value === 'number' || typeof value === 'string' ? value : undefined;
@@ -1848,7 +1923,7 @@
     function backup() {
       const logs = Object.values(readObject(KEY.logs));
       const tracked = trackData();
-      const tracking = { live: liveData(), sold: soldData(), N: tracked.N, p: tracked.p, S: tracked.S, nw: tracked.nw };
+      const tracking = { live: liveData(), sold: soldData(), N: tracked.N, p: tracked.p, S: tracked.S };
       if (!logs.length && !tracking.live.length && !tracking.N.length) {
         setStatus('Nothing to back up yet. Import some trades first.');
         return;
@@ -1883,6 +1958,7 @@
         setStatus('Restore failed: this is not a Torn Stock Ledger backup file.');
         return;
       }
+      await stopBackgroundRead();
       if (!acquireLock()) {
         setStatus('An import is running in another tab. Let it finish, then restore.');
         return;
@@ -1929,7 +2005,7 @@
         }
         const excludedNow = readObject(KEY.excluded);
         for (const [id, on] of Object.entries(data.excluded && typeof data.excluded === 'object' ? data.excluded : {})) {
-          if (on === true && /^\d{1,6}:[A-Za-z0-9_-]{1,40}$/.test(id)) excludedNow[id] = true;
+          if (on === true && /^\d{1,6}:[A-Za-z0-9_-]{1,40}$/.test(id)) excludedNow[id.replace(/:all$/, ':rest')] = true;
         }
         GM_setValue(KEY.excluded, excludedNow);
         const signup = Number(data.signup);
@@ -1937,6 +2013,7 @@
           GM_setValue(KEY.signup, signup);
         }
         GM_setValue(KEY.logs, cache);
+        GM_setValue(KEY.tradesAt, Date.now());
         GM_setValue(KEY.coverage, normalizeCoverage([...coverage(), ...restoredCoverage]));
         GM_setValue(KEY.manual, manual);
         GM_setValue(KEY.stockMap, stockMap);
@@ -1959,7 +2036,6 @@
           merge(track.p, data.tracking.p);
           if (data.tracking.S) merge(track.S, data.tracking.S);
           GM_setValue(KEY.track, track);
-
         }
         render();
         drawTracking();
@@ -2062,7 +2138,7 @@
     }
     function lineChart(box, points, colour, label, height) {
       const W = 1000, H = height, L = 128, R = 12, T = 14, B = 34;
-      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img' });
+      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': box.querySelector('h3')?.textContent || 'Chart' });
       const tipLine = make('div', 'chart-tip');
       box.append(svg, tipLine);
       if (points.length < 2) return emptyChart(svg, W, H);
@@ -2102,7 +2178,7 @@
     }
     function barChart(box, rows, height, hint = '') {
       const W = 1000, H = height, L = 128, R = 12, T = 18, B = 34;
-      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img' });
+      const svg = svgNode('svg', { class: 'chart', viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': box.querySelector('h3')?.textContent || 'Chart' });
       const tipLine = make('div', 'chart-tip');
       tipLine.textContent = hint;
       box.append(svg, tipLine);
@@ -2143,11 +2219,11 @@
     let profitMemo = { sign: '', value: null };
     function cachedProfit(t) {
       const cache = readObject(KEY.logs), manual = readObject(KEY.manual);
-      const count = Object.keys(cache).length;
+      const count = Object.keys(cache).length, blocks = tickedBlocks();
       if (!count) return null;
-      const sign = count + ':' + JSON.stringify(manual).length + ':' + Math.floor(t / DAY);
+      const sign = [count, JSON.stringify(manual), JSON.stringify(blocks), Math.floor(t / DAY)].join('|');
       if (profitMemo.sign === sign) return profitMemo.value;
-      const sells = ledgerRows(Object.values(cache), state.stockMap, manual).rows.filter(row => row.action === 'SELL');
+      const sells = ledgerRows(Object.values(cache), state.stockMap, manual, blocks).rows.filter(row => row.action === 'SELL');
       const byMonth = new Map();
       let total = 0, recent = 0, unknown = 0;
       for (const row of sells) {
@@ -2365,7 +2441,7 @@
           const ignored = readObject(KEY.excluded);
           const ordered = [...list].sort((a, b) => Boolean(ignored[a.id]) - Boolean(ignored[b.id]));
           // What a sale would pay right now, after Torn's 0.10% sell fee (same sums as the ledger).
-                    let sumValue = 0, sumGain = 0, uncosted = 0, counted = 0;
+          let sumValue = 0, sumGain = 0, uncosted = 0, counted = 0;
           for (const h of ordered) {
             const off = Boolean(ignored[h.id]);
             const gain = h.c == null ? null : saleNet(h.p, h.n) - h.c;
@@ -2423,8 +2499,9 @@
       drawTracking();
     }
     // Trades brought in by a read: extend a view that runs up to the present, then redraw.
+    // Waits while an import runs or a buy price is being typed.
     onNewTrades = () => {
-      if (!page.isConnected) return;
+      if (!page.isConnected || state.busy || page.querySelector('.edit-input')) return;
       if (state.view && state.view.to >= now() - 2 * DAY) state.view = { ...state.view, to: Math.max(state.view.to, now()) };
       render();
       drawTracking();
@@ -2432,7 +2509,15 @@
     for (const button of sectionButtons) button.addEventListener('click', () => showSection(button.dataset.section));
     showSection(section);
     // Redraws from saved data only; the readings themselves come from the tracking timer.
-    setInterval(() => { if (page.isConnected && !document.hidden) drawTracking(); }, 30000);
+    // New trades may have been read by another Torn tab. A chart being pointed at is left alone.
+    setInterval(() => {
+      if (!page.isConnected || document.hidden) return;
+      if (Number(GM_getValue(KEY.tradesAt, 0)) !== seenTradesAt) onNewTrades();
+      else if (!page.querySelector('.chart:hover')) {
+        drawTracking();
+        if (tipTarget && !tipTarget.isConnected) hideTip();
+      }
+    }, 15000);
 
     page.appendChild(tip);
     return page;
@@ -2511,7 +2596,7 @@
     const t = readObject(KEY.track);
     return {
       N: pairs(t.N), p: pairs(t.p), S: pairs(t.S), sDone: Boolean(t.sDone),
-      sq: Array.isArray(t.sq) ? t.sq.filter(Number.isSafeInteger) : null, nw: t.nw && typeof t.nw === 'object' ? t.nw : null,
+      sq: Array.isArray(t.sq) ? t.sq.filter(Number.isSafeInteger) : null,
       hourAt: Number(t.hourAt) || 0, queue: Array.isArray(t.queue) ? t.queue.filter(Number.isSafeInteger) : null,
       done: Boolean(t.done), noAccess: Number(t.noAccess) || 0, total: Number(t.total) || 0
     };
@@ -2523,19 +2608,6 @@
     if (at >= 0) list[at] = [ts, value];
     else { list.push([ts, value]); list.sort((a, b) => a[0] - b[0]); }
   }
-  // v1 calls send the key in the header, with the same query fallback as the stock-names call.
-  async function v1(key, path, params) {
-    const keyInQuery = Boolean(GM_getValue(KEY.v1Query, false));
-    try {
-      return await apiJSON(path, params, () => {}, { key, keyInQuery });
-    } catch (error) {
-      if (keyInQuery || !(error instanceof ApiError) || (error.code !== 1 && error.code !== 2)) throw error;
-      const data = await apiJSON(path, params, () => {}, { key, keyInQuery: true });
-      GM_setValue(KEY.v1Query, true);
-      return data;
-    }
-  }
-
   // Benefit blocks. Payouts are fixed by Torn; the share requirement is read from
   // the API when available and falls back to this table. kind: cash ($ per block),
   // stat (amount of a bar or points per block), item (one per block), passive (a perk).
@@ -2581,8 +2653,18 @@
   async function readPayoutValues(key, t) {
     const saved = readObject(KEY.payoutValues);
     if (t - (Number(saved.at) || 0) < 3600) return;
+    // A key without torn → items is not asked again for 6 hours (or until Test Key).
+    if (saved.denied?.key === keySign(key) && t < Number(saved.denied.until)) return;
     const out = { at: t, items: {}, point: Number(saved.point) || 0 };
-    const data = await v1(key, '/torn/', { selections: 'items' });
+    let data;
+    try {
+      data = await v1(key, '/torn/', { selections: 'items' }, undefined, null);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 16) {
+        GM_setValue(KEY.payoutValues, { ...saved, denied: { key: keySign(key), until: t + 6 * 3600 } });
+      }
+      throw error;
+    }
     const names = Object.values(data?.items && typeof data.items === 'object' ? data.items : {})
       .map(item => ({ name: String(item?.name || '').toLowerCase(), value: Number(item?.market_value) || 0 }));
     for (const [acronym, info] of Object.entries(BENEFITS)) {
@@ -2592,7 +2674,7 @@
       if (match?.value > 0) out.items[acronym] = match.value;
     }
     try {
-      const pawn = await v1(key, '/torn/', { selections: 'pawnshop' });
+      const pawn = await v1(key, '/torn/', { selections: 'pawnshop' }, undefined, null);
       if (Number(pawn?.pawnshop?.points_value) > 0) out.point = Number(pawn.pawnshop.points_value);
     } catch (error) { if (!(error instanceof ApiError)) throw error; }
     GM_setValue(KEY.payoutValues, out);
@@ -2602,20 +2684,25 @@
   let onNewTrades = null;
   let logDeniedUntil = 0;
   // New trades since the last date already checked: one call per read, usually
-  // empty. The first full import is still started from the Ledger.
+  // empty. The first full import is still started from the Ledger, and an import
+  // you start stops this read.
   async function readNewTrades(key, t) {
     const checked = coverage();
     if (!checked.length || Date.now() < logDeniedUntil) return;
     const from = Math.max(...checked.map(pair => Number(pair[1]) || 0)) + 1;
-    if (!(from > 1) || from > t || !acquireLock()) return;
+    if (!(from > 1) || from > t || !acquireLock(true)) return;
+    let finished;
+    backgroundRead = { abort: new AbortController(), done: new Promise(resolve => { finished = resolve; }) };
     try {
-      const result = await importRange(key, from, t, () => {});
+      const result = await importRange(key, from, t, () => {}, backgroundRead.abort.signal);
       if (result.added && onNewTrades) onNewTrades();
     } catch (error) {
       if (error instanceof ApiError && error.code === 16) logDeniedUntil = Date.now() + 6 * 3600000;
       // Anything else (a dropped connection, an incomplete page) is simply tried again on the next read.
     } finally {
       releaseLock();
+      backgroundRead = null;
+      finished();
     }
   }
 
@@ -2639,8 +2726,8 @@
     tracking = true;
     try {
       const t = now();
-      const market = await v1(key, '/torn/', { selections: 'stocks' });
-      const mine = await v1(key, '/user/', { selections: 'stocks' });
+      const market = await v1(key, '/torn/', { selections: 'stocks' }, undefined, null);
+      const mine = await v1(key, '/user/', { selections: 'stocks' }, undefined, null);
       let value = 0;
       const held = [], owned = {};
       const marketById = {};
@@ -2662,17 +2749,12 @@
         }
         if (!(price > 0) || !(shares > 0)) continue;
         value += price * shares;
-        // One line per purchase, as Torn records them: each has its own shares, buy price and date.
+        // One line per purchase, as Torn records them.
         const name = String(info?.acronym || id).slice(0, 12);
-        let listed = 0;
-        for (const [txid, purchase] of Object.entries(stock?.transactions && typeof stock.transactions === 'object' ? stock.transactions : {})) {
-          const bought = Number(purchase?.bought_price), count = Number(purchase?.shares), time = Number(purchase?.time_bought);
-          if (!(count > 0) || !/^[A-Za-z0-9_-]{1,40}$/.test(String(txid))) continue;
-          listed += count;
-          held.push({ id: id + ':' + txid, a: name, n: count, p: price, v: price * count,
-            c: bought > 0 ? bought * count : null, t: Number.isSafeInteger(time) && time > 0 ? time : 0 });
+        for (const item of purchasesOf(id, stock)) {
+          held.push({ id: item.id, a: name, n: item.shares, p: price, v: price * item.shares,
+            c: item.price != null ? item.price * item.shares : null, t: item.time });
         }
-        if (shares - listed > 0) held.push({ id: id + ':rest', a: name, n: shares - listed, p: price, v: price * (shares - listed), c: null, t: 0 });
       }
       held.sort((a, b) => a.a.localeCompare(b.a) || a.t - b.t);
       GM_setValue(KEY.liveHold, { at: t, list: held });
@@ -2700,13 +2782,10 @@
       if (t - track.noAccess < 6 * 3600) return;
       try {
         if (t - track.hourAt >= 3600) {
-          const worth = await v1(key, '/user/', { selections: 'networth' });
+          const worth = await v1(key, '/user/', { selections: 'networth' }, undefined, null);
           const total = Number(worth?.networth?.total);
-          if (Number.isFinite(total)) {
-            upsert(track.N, dayStart(t), total);
-            track.nw = Object.fromEntries(Object.entries(worth.networth).filter(([, v]) => typeof v === 'number'));
-          }
-          const stats = await v1(key, '/user/', { selections: 'personalstats', stat: 'stockprofits,stocklosses,stockfees' });
+          if (Number.isFinite(total)) upsert(track.N, dayStart(t), total);
+          const stats = await v1(key, '/user/', { selections: 'personalstats', stat: 'stockprofits,stocklosses,stockfees' }, undefined, null);
           if (stats?.personalstats) upsert(track.p, dayStart(t), netProfit(stats.personalstats));
           track.hourAt = t;
         }
@@ -2726,7 +2805,7 @@
             const ts = track.queue[0];
             const past = await v1(key, '/user/', {
               selections: 'personalstats', stat: 'networth,stockprofits,stocklosses,stockfees', timestamp: ts
-            });
+            }, undefined, null);
             track.queue.shift();
             const s = past?.personalstats || {};
             if (Number(s.networth) || Number(s.stockprofits)) {
@@ -2748,7 +2827,7 @@
             const ts = track.sq[0];
             let past = null;
             try {
-              past = await v1(key, '/user/', { selections: 'personalstats', stat: 'networthstockmarket', timestamp: ts });
+              past = await v1(key, '/user/', { selections: 'personalstats', stat: 'networthstockmarket', timestamp: ts }, undefined, null);
             } catch (error) {
               if (!(error instanceof ApiError) || error.code === 16 || error.code === 5) throw error;
             }
@@ -2814,6 +2893,7 @@
   function start() {
     const params = new URLSearchParams(location.search);
     if (location.pathname !== '/page.php' || params.get('sid') !== 'stocks') return;
+    addStyles();
     const dedicated = params.get('ewStockLedger') === '1';
     let scheduled = false;
     let watchingRoot = false;
